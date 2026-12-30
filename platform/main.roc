@@ -5,7 +5,7 @@ platform ""
 		view : Model -> Html(Msg),
 		subscriptions : Model -> List(Sub(Msg))
 	}
-	exposes [Effect, Sub, Wire, Http, Time, Keyboard, Console, DOM, Navigation, Clipboard, Port, WebCrypto, Media]
+	exposes [Effect, Sub, Wire, Http, Time, Keyboard, Console, DOM, Navigation, Clipboard, Port, WebCrypto, Media, Test]
 	packages {
 		# The Html/Attribute tree types live in the joy-html package so
 		# apps and view packages (e.g. joy-carousel) see the same nominal
@@ -94,6 +94,7 @@ import Port
 import WebCrypto
 import Media
 import Wire
+import Test
 
 # The host holds the model as an opaque `Box(Model)` between calls, and every
 # event handler and effect callback as an opaque box, so it never needs to

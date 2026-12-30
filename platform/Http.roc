@@ -61,6 +61,29 @@ timeout_to_u64 = |t|
 		NoTimeout => 0
 	}
 
+u64_to_timeout : U64 -> [TimeoutMilliseconds(U64), NoTimeout]
+u64_to_timeout = |ms|
+	if ms == 0 {
+		NoTimeout
+	} else {
+		TimeoutMilliseconds(ms)
+	}
+
+str_to_method : Str -> Method
+str_to_method = |method|
+	match method {
+		"OPTIONS" => OPTIONS
+		"GET" => GET
+		"POST" => POST
+		"PUT" => PUT
+		"DELETE" => DELETE
+		"HEAD" => HEAD
+		"TRACE" => TRACE
+		"CONNECT" => CONNECT
+		"PATCH" => PATCH
+		other => EXTENSION(other)
+	}
+
 # Decode the response the http feature answers with. Statuses 1-99 are
 # impossible in real HTTP, so it reports transport failures in-band: raw
 # status 0 means the request never completed, raw status 1 means it timed
@@ -246,6 +269,81 @@ Http := [].{
 	request_file : { method : Method, uri : Str, headers : List(Header), file : U32, start : U64, len : U64, timeout_ms : [TimeoutMilliseconds(U64), NoTimeout] }, (Try(Response, [HttpErr([Timeout, NetworkError])]) -> msg) -> Effect(msg)
 	request_file = |req, on_result|
 		send_file(method_to_str(req.method), req.uri, req.headers, { file: req.file, start: req.start, len: req.len }, timeout_to_u64(req.timeout_ms), on_result)
+
+	## For tests. Decode an HTTP request effect (`joy/http/send`) back into
+	## an [Http.Request]. Returns `Err(NotHttp)` for any other effect.
+	as_request : Effect(msg) -> Try(Request, [NotHttp])
+	as_request = |effect|
+		match effect.describe() {
+			Call({ id: "joy/http/send", args }) => {
+				r = Wire.reader(args)
+				(method_str, r1) = r.str().map_err(|_| NotHttp)?
+				(uri, r2) = r1.str().map_err(|_| NotHttp)?
+				(count, r3) = r2.u32().map_err(|_| NotHttp)?
+				(headers, r4) = read_headers(r3, count, []).map_err(|_| NotHttp)?
+				(body, r5) = r4.bytes().map_err(|_| NotHttp)?
+				(timeout, _) = r5.u64().map_err(|_| NotHttp)?
+				Ok({
+					method: str_to_method(method_str),
+					uri,
+					headers,
+					body,
+					timeout_ms: u64_to_timeout(timeout),
+				})
+			}
+			_ => Err(NotHttp)
+		}
+
+	## For tests. Decode a file upload effect (`joy/http/send_file`) back into
+	## its request fields. Returns `Err(NotHttp)` for any other effect.
+	as_request_file : Effect(msg) -> Try({ method : Method, uri : Str, headers : List(Header), file : U32, start : U64, len : U64, timeout_ms : [TimeoutMilliseconds(U64), NoTimeout] }, [NotHttp])
+	as_request_file = |effect|
+		match effect.describe() {
+			Call({ id: "joy/http/send_file", args }) => {
+				r = Wire.reader(args)
+				(method_str, r1) = r.str().map_err(|_| NotHttp)?
+				(uri, r2) = r1.str().map_err(|_| NotHttp)?
+				(count, r3) = r2.u32().map_err(|_| NotHttp)?
+				(headers, r4) = read_headers(r3, count, []).map_err(|_| NotHttp)?
+				(file, r5) = r4.u32().map_err(|_| NotHttp)?
+				(start, r6) = r5.u64().map_err(|_| NotHttp)?
+				(len, r7) = r6.u64().map_err(|_| NotHttp)?
+				(timeout, _) = r7.u64().map_err(|_| NotHttp)?
+				Ok({
+					method: str_to_method(method_str),
+					uri,
+					headers,
+					file,
+					start,
+					len,
+					timeout_ms: u64_to_timeout(timeout),
+				})
+			}
+			_ => Err(NotHttp)
+		}
+
+	## For tests. Deliver an [Http.Response] to an HTTP request effect
+	## (`joy/http/send` or `joy/http/send_file`), returning the message its
+	## callback produces.
+	respond : Effect(msg), Response -> Try(msg, [NotHttp])
+	respond = |effect, resp|
+		match effect.describe() {
+			Call({ id: "joy/http/send", .. }) | Call({ id: "joy/http/send_file", .. }) =>
+				effect.deliver(encode_response(resp)).map_err(|_| NotHttp)
+			_ => Err(NotHttp)
+		}
+
+	## For tests. Deliver a transport failure (`Timeout` or `NetworkError`) to
+	## an HTTP request effect, returning the message its callback produces.
+	fail : Effect(msg), [Timeout, NetworkError] -> Try(msg, [NotHttp])
+	fail = |effect, err| {
+		status =
+			match err {
+				NetworkError => 0
+				Timeout => 1
+			}
+		respond(effect, { status, headers: [], body: [] })
+	}
 }
 
 # A request with a body: method, url, headers, the body, then the timeout
@@ -298,6 +396,18 @@ read_headers = |r, left, acc|
 		(value, r2) = r1.str()?
 		read_headers(r2, left - 1, acc.append({ name, value }))
 	}
+
+encode_response : Http.Response -> List(U8)
+encode_response = |resp|
+	[0].concat(
+		resp.headers
+			.fold(
+				Wire.writer({}).u16(resp.status).u32(resp.headers.len().to_u32_wrap()),
+				|w, h| w.str(h.name).str(h.value),
+			)
+			.bytes(resp.body)
+			.done(),
+	)
 
 # The status decoding and the constructor wiring are pure, so pin them here.
 # A wrong wire field (say, a swapped start/len) would otherwise only show up
@@ -478,4 +588,65 @@ expect {
 				and answered(effect, answer_with(0, [], [])) == "network"
 		Err(_) => Bool.False
 	}
+}
+
+# Typed test helpers: as_request, as_request_file, respond, fail.
+expect {
+	req = {
+		method: POST,
+		uri: "/api/todos",
+		headers: [{ name: "content-type", value: "application/json" }],
+		body: "{\"title\":\"hi\"}".to_utf8(),
+		timeout_ms: TimeoutMilliseconds(5000),
+	}
+	effect = Http.request(req, try_label)
+	Http.as_request(effect) == Ok(req)
+		and Http.as_request_file(effect) == Err(NotHttp)
+		and Http.respond(effect, { status: 201, headers: [], body: [] }) == Ok("ok:201")
+		and Http.fail(effect, Timeout) == Ok("timeout")
+		and Http.fail(effect, NetworkError) == Ok("network")
+}
+
+expect {
+	req = {
+		method: EXTENSION("PROPFIND"),
+		uri: "/dav",
+		headers: [],
+		body: [],
+		timeout_ms: NoTimeout,
+	}
+	Http.as_request(Http.request(req, try_label)) == Ok(req)
+}
+
+expect {
+	req = {
+		method: PUT,
+		uri: "/upload/7",
+		headers: [{ name: "x-tag", value: "a" }],
+		file: 4,
+		start: 10,
+		len: 20,
+		timeout_ms: TimeoutMilliseconds(1000),
+	}
+	effect = Http.request_file(req, try_label)
+	Http.as_request_file(effect) == Ok(req)
+		and Http.as_request(effect) == Err(NotHttp)
+		and Http.respond(effect, { status: 204, headers: [], body: [] }) == Ok("ok:204")
+		and Http.fail(effect, Timeout) == Ok("timeout")
+}
+
+expect {
+	other : Effect(Str)
+	other = Effect.send("my_app/other", [])
+	Http.as_request(other) == Err(NotHttp)
+		and Http.respond(other, { status: 200, headers: [], body: [] }) == Err(NotHttp)
+		and Http.fail(other, NetworkError) == Err(NotHttp)
+}
+
+expect {
+	other_call : Effect(Str)
+	other_call = Effect.call("my_app/other", [], |_| "nope")
+	Http.as_request(other_call) == Err(NotHttp)
+		and Http.respond(other_call, { status: 200, headers: [], body: [] }) == Err(NotHttp)
+		and Http.fail(other_call, Timeout) == Err(NotHttp)
 }
