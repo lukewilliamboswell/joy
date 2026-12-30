@@ -97,10 +97,10 @@ Wire := [].{
 	## ```
 	Writer :: List(U8).{
 		u8 : Wire.Writer, U8 -> Wire.Writer
-		u8 = |Writer.(list), n| Writer.(list.append(tag_u8).append(n))
+		u8 = |Writer.(buf), n| Writer.(buf.append(tag_u8).append(n))
 
 		bool : Wire.Writer, Bool -> Wire.Writer
-		bool = |Writer.(list), b| Writer.(list.append(tag_bool).append(if (b) 1 else 0))
+		bool = |Writer.(buf), b| Writer.(buf.append(tag_bool).append(if (b) 1 else 0))
 
 		u16 : Wire.Writer, U16 -> Wire.Writer
 		u16 = |w, n| put_le(w, tag_u16, n.to_u64(), 2)
@@ -124,8 +124,8 @@ Wire := [].{
 		str = |w, s| put_bytes(w, tag_str, s.to_utf8())
 
 		u16s : Wire.Writer, List(U16) -> Wire.Writer
-		u16s = |Writer.(list), items| {
-			var $out = append_le(list.reserve(1 + 4 + items.len() * 2).append(tag_u16s), items.len(), 4)
+		u16s = |Writer.(buf), items| {
+			var $out = append_le(buf.reserve(1 + 4 + items.len() * 2).append(tag_u16s), items.len(), 4)
 			for n in items {
 				v = n.to_u64()
 				$out = $out.append(v.to_u8_wrap()).append(v.shr_zf_wrap(8).to_u8_wrap())
