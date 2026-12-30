@@ -118,6 +118,7 @@ hot_apps = [
 	"hot_told_v2",
 	"jsbench_keyed",
 	"spa-todomvc",
+	"cancel",
 ]
 
 is_harness = |name| name.starts_with("check_") and name.ends_with(".mjs")

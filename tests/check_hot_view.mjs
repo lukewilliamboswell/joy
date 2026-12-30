@@ -70,9 +70,10 @@ const STAYS = ['name', 'typed', 'bump', 'count', 'more', 'open', 'confirm', 'sen
   expect('view: a new element goes where the new view has it, without moving the rest',
     t.tags(), 'h1,h2,input,p,button,p,strong,details,button,dialog,div,div,div');
 
-  // The new app's handlers, and only those, are on the elements it kept.
-  expect('view: a kept element has only the new app\'s listener',
-    `${t.el('bump').listenerCount('click')}|${t.el('name').listenerCount('input')}`, '1|1');
+  // The new app's delegated listeners, and only those, are on the root,
+  // with no direct click/input listeners on the kept elements.
+  expect('view: root holds only the new app\'s delegated listeners',
+    `${t.root.listenerCount('click')}|${t.root.listenerCount('input')}|${t.el('bump').listenerCount('click')}|${t.el('name').listenerCount('input')}`, '1|1|0|0');
   t.click('bump');
   expect('view: a kept element\'s handler runs the new app', t.read('count'), '3');
   t.type('joy!');

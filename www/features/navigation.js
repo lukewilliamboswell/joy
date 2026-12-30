@@ -23,5 +23,7 @@ defineSubscription('joy/navigation/url_changed', (args, host, emit) =>
 //// subscription joy/navigation/link_clicks
 // The whole address of a link of this site clicked inside the
 // app, which the app then answers for (see onLinkClick).
-defineSubscription('joy/navigation/link_clicks', (args, host, emit) =>
-  host.dom.onLinkClick(host.root(), (url) => emit(new WireWriter().str(url))));
+defineSubscription('joy/navigation/link_clicks', (args, host, emit) => {
+  host.delegate?.('click');
+  return host.dom.onLinkClick(host.root(), (url) => emit(new WireWriter().str(url)));
+});

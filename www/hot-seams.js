@@ -82,7 +82,8 @@ handle.hooks = {
   reader: (bytes) => new WireReader(bytes),
   adopt,
   pin: restoreControl,
-  listeners: [domListener, compositionListener],
+  listeners: [domListener, delegatedListener, compositionListener],
+  delegated: () => delegatedEvents,
   nodes: () => nodeList,
   // The attributes this runtime's view put on `node`, or undefined for an
   // element it never set one on, like one it took over from the server.
@@ -95,7 +96,12 @@ handle.hooks = {
   // The view now lives under `node`, which Joy's dev module made match it, with
   // each node that was kept named in `kept`.
   setRoot: (node, kept) => {
+    const prev = root;
     root = node;
+    for (const name of delegatedEvents) {
+      prev.removeEventListener?.(name, delegatedListener);
+      dom.on(root, name, delegatedListener);
+    }
     nodeList = nodeList.map((n) => kept.get(n) ?? n);
   },
   // What outlives one wasm instance when the app is hot reloaded into another:

@@ -54,11 +54,14 @@ const CALL = 1;
 const SEND = 2;
 const SUB_START = 3;
 const SUB_STOP = 4;
+const CALL_KEYED = 5;
+const CANCEL = 6;
 
 // The effects that need more than what their kind says. Every other call is
 // answered once, every other send is done once it runs, so it never runs again.
-const isRequest = (e) => e.kind === CALL && e.effect.startsWith('joy/http/');
-const isDebounce = (e) => e.kind === CALL && e.effect === 'joy/time/debounce';
+const isAnyCall = (e) => e.kind === CALL || e.kind === CALL_KEYED;
+const isRequest = (e) => isAnyCall(e) && e.effect.startsWith('joy/http/');
+const isDebounce = (e) => isAnyCall(e) && e.effect === 'joy/time/debounce';
 const isCancel = (e) => e.kind === SEND && e.effect === 'joy/time/cancel';
 const isDialog = (e) => e.kind === SEND && (e.effect === 'joy/dom/show_modal' || e.effect === 'joy/dom/close_modal');
 const isTitle = (e) => e.kind === SEND && e.effect === 'joy/dom/set_title';
@@ -517,7 +520,7 @@ function instrument(rt) {
   // A debounce re-armed or cancelled ends the call waiting under its key through
   // the feature itself, which comes back as `endCall`.
   function track(e) {
-    if (e.kind === CALL) {
+    if (isAnyCall(e)) {
       inFlight.push(e);
       if (isRequest(e) && lastEntry) (lastEntry.asked ??= []).push(requestKey(e));
     } else if (isDialog(e)) {
@@ -628,10 +631,13 @@ function instrument(rt) {
       held.subs.set(e.id, e);
     } else if (e.kind === SUB_STOP) {
       held.subs.delete(e.id);
-    } else if (e.kind === CALL) {
+    } else if (isAnyCall(e)) {
+      if (e.kind === CALL_KEYED) dropEffectKey(held, e.key);
       if (isDebounce(e)) dropKeyed(held, firstStr(e));
       if (isRequest(e) && held.again) askAgain(held, e);
       held.oneShots.push(e);
+    } else if (e.kind === CANCEL) {
+      dropEffectKey(held, e.key);
     } else if (isCancel(e)) {
       dropKeyed(held, firstStr(e));
     } else if (isDialog(e)) {
@@ -651,6 +657,11 @@ function instrument(rt) {
 
   function dropKeyed(held, key) {
     const found = held.oneShots.findIndex((waiting) => isDebounce(waiting) && firstStr(waiting) === key);
+    if (found >= 0) exports.drop_call_cb(held.oneShots.splice(found, 1)[0].cb);
+  }
+
+  function dropEffectKey(held, key) {
+    const found = held.oneShots.findIndex((waiting) => waiting.kind === CALL_KEYED && waiting.key === key);
     if (found >= 0) exports.drop_call_cb(held.oneShots.splice(found, 1)[0].cb);
   }
 
@@ -966,7 +977,11 @@ function instrument(rt) {
       }
       for (const child of dom.childrenOf(node)) strip(child);
     };
-    for (const child of dom.childrenOf(rt.hooks.root())) strip(child);
+    const rootEl = rt.hooks.root();
+    for (const name of rt.hooks.delegated?.() ?? []) {
+      for (const listener of rt.hooks.listeners) rootEl.removeEventListener?.(name, listener);
+    }
+    for (const child of dom.childrenOf(rootEl)) strip(child);
     return { watched, nodes, attrs: rt.hooks.viewAttrs };
   }
 

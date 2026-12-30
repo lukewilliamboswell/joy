@@ -8,6 +8,54 @@ import { foreignAttr, foreignTagName } from '../www/runtime.js';
 // one (xlink:href) in `attrNs`. Both use the runtime's own tables, so a
 // harness checks that the runtime asks for the right namespace and the
 // browser suite checks the tables against a real parser.
+// Tests sometimes pass a synthetic plain-object `ev.target` (e.g.
+// `input.listeners.input({ target: { value: 'hi' } })`) with a delegated
+// root listener. Preserve the synthetic target for eventProp/eventFile while
+// giving the delegated listener the real El as `ev.target` to walk up from.
+const SYNTH = Symbol('joyFakeTarget');
+
+function makeListenersProxy(el) {
+  return new Proxy({}, {
+    get(_target, event) {
+      if (typeof event !== 'string') return undefined;
+      if (Object.hasOwn(el.bound, event)) {
+        return (domEvent) => {
+          const ev = domEvent ?? {};
+          ev.currentTarget = el;
+          ev.type = event;
+          for (const f of [...(el.bound[event] ?? [])]) f(ev);
+        };
+      }
+      // Walk up to find the root/ancestor carrying a delegated listener.
+      let top = el.parent;
+      while (top && !Object.hasOwn(top.bound, event)) top = top.parent;
+      if (!top) return undefined;
+      return (domEvent) => {
+        const ev = domEvent ?? {};
+        ev.type = event;
+        if (ev.bubbles === undefined) ev.bubbles = true;
+        const hadTarget = ev.target !== undefined;
+        const isNode = ev.target instanceof El || ev.target instanceof Text;
+        if (!hadTarget) {
+          ev.target = el;
+        } else if (!isNode && ev.target != null) {
+          ev[SYNTH] = ev.target;
+          ev.target = el;
+        }
+        ev.currentTarget = top;
+        for (const f of [...(top.bound[event] ?? [])]) f(ev);
+      };
+    },
+    has(_target, event) {
+      if (typeof event !== 'string') return false;
+      for (let up = el; up; up = up.parent) {
+        if (Object.hasOwn(up.bound, event)) return true;
+      }
+      return false;
+    },
+  });
+}
+
 export class El {
   constructor(tag, ns = 'html') {
     this.tag = tag;
@@ -15,10 +63,11 @@ export class El {
     this.attrNs = new Map();
     this.children = [];
     // Like addEventListener, an event can have several listeners; firing
-    // `listeners[event]()` calls them all, so a runtime that double-binds
-    // dispatches twice here exactly as it would in a browser.
+    // `listeners[event]()` calls them all (or walks up to a delegated root
+    // listener), so a runtime that double-binds dispatches twice here exactly
+    // as it would in a browser.
     this.bound = {}; // event -> fn[]
-    this.listeners = {};
+    this.listeners = makeListenersProxy(this);
     this.attrs = new Map();
     this.parent = null;
   }
@@ -93,16 +142,6 @@ export const fakeDom = {
   },
   on: (node, event, fn) => {
     (node.bound[event] ??= []).push(fn);
-    // Browsers hand listeners currentTarget and type, harnesses call
-    // `listeners.click()` bare, so the dispatcher fills both in. Mutates
-    // the caller's event rather than copying: bubbling harnesses pass one
-    // event through several nodes and rely on its identity.
-    node.listeners[event] = (domEvent) => {
-      const ev = domEvent ?? {};
-      ev.currentTarget = node;
-      ev.type = event;
-      for (const f of [...node.bound[event]]) f(ev);
-    };
   },
   setText: (node, s) => { node.text = s; },
   childrenOf: (node) => node.children ?? [],
@@ -169,7 +208,8 @@ export const fakeDom = {
   // Mirrors browserDom.eventProp: read the wired property, stringified;
   // missing, null and NaN read as "".
   eventProp: (e, prop) => {
-    const v = e?.target?.[prop];
+    const t = e?.[SYNTH] ?? e?.target;
+    const v = t?.[prop];
     return v == null || v !== v ? '' : String(v);
   },
   eventKeyInfo: (e) => ({
@@ -198,7 +238,7 @@ export const fakeDom = {
   }),
   // Tests put a FakeFile on the input (node.fakeFile = ...) before firing
   // its change listener, mirroring a browser's e.target.files[0].
-  eventFile: (e) => e?.target?.fakeFile ?? null,
+  eventFile: (e) => (e?.[SYNTH] ?? e?.target)?.fakeFile ?? null,
   // Selector support is what the harnesses need: "#id" or a bare tag name,
   // resolved against every <dialog> ever created. Calls are recorded for
   // assertions.

@@ -587,7 +587,11 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // `here` is the event when this runs inside its own listener.
   function deliverAll(fires, here) {
     if (fires.length === 1 && here !== undefined) {
-      deliver(fires[0], here);
+      // Under event delegation, `here.currentTarget` is `root`; pass the
+      // matched handler's node so hot-reload recording identifies the source.
+      const fire = fires[0];
+      const from = here.currentTarget === fire.node ? here : { currentTarget: fire.node, type: here.type };
+      deliver(fire, from);
     } else {
       together(() => {
         fires.forEach((fire, i) => deliver(fire, { currentTarget: fire.node, type: fire.domEvent.type, together: i > 0 }));
@@ -635,10 +639,62 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     compositionTimers.add(id);
   };
 
+  // Bubbling UI/form events are bound once on `root` (one listener per event
+  // type per app) rather than once per element. Non-bubbling events (focus,
+  // blur, scroll, mouseenter/mouseleave, compositionend, etc.) and any event
+  // outside this list bind directly on the element via `domListener`.
+  const DELEGATED_EVENTS = new Set([
+    'click', 'dblclick', 'auxclick', 'contextmenu',
+    'mousedown', 'mouseup', 'mousemove', 'mouseover', 'mouseout',
+    'pointerdown', 'pointerup', 'pointermove', 'pointerover', 'pointerout', 'pointercancel',
+    'touchstart', 'touchend', 'touchmove', 'touchcancel',
+    'keydown', 'keyup', 'keypress',
+    'input', 'beforeinput', 'change', 'submit', 'reset',
+    'focusin', 'focusout',
+    'wheel',
+    'drag', 'dragstart', 'dragend', 'dragover', 'dragenter', 'dragleave', 'drop',
+    'copy', 'cut', 'paste',
+  ]);
+  const delegatedEvents = new Set();
+  function ensureDelegated(name) {
+    if (!delegatedEvents.has(name)) {
+      delegatedEvents.add(name);
+      dom.on(root, name, delegatedListener);
+    }
+  }
+
+  // Shared root listener for delegated bubbling events. Walks from the event's
+  // target up to `root`, capturing all active handlers in the current view
+  // before running any of them (see `deliverAll`).
+  const delegatedListener = (domEvent) => {
+    if (painting) return;
+    if (domEvent[TAKEN] !== undefined) return;
+    const type = domEvent.type;
+    const way = [];
+    for (let up = domEvent.target; up != null && up !== root; up = dom.parentOf(up)) {
+      const d = up[EVENTS]?.get(type);
+      if (d === undefined || d === null) continue;
+      way.push({ node: up, d });
+      if (d.stopPropagation) break;
+    }
+    if (way.length === 0) return;
+    if (way[way.length - 1].d.stopPropagation) domEvent.stopPropagation?.();
+    domEvent[TAKEN] = way;
+    const fires = [];
+    for (const passed of way) {
+      const fire = prepare(domEvent, passed.node, passed.d);
+      if (fire) fires.push(fire);
+    }
+    if (fires.length === 0) return;
+    if (stepping) arrived.push(...fires);
+    else run(() => deliverAll(fires, domEvent));
+  };
+
   function setHandler(node, name, desc) {
     const m = eventsFor(node);
     if (!m.has(name)) {
-      dom.on(node, name, domListener);
+      if (DELEGATED_EVENTS.has(name)) ensureDelegated(name);
+      else dom.on(node, name, domListener);
       if (name === 'input' && desc.kind === 'value') dom.on(node, 'compositionend', compositionListener);
     }
     m.set(name, desc);
@@ -1749,7 +1805,8 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   function callFeature(e) {
     const controller = new AbortController();
     const entry = { cb: e.cb, controller, done: false };
-    if (e.key) {
+    const isKeyed = e.kind === 5;
+    if (isKeyed) {
       cancelKey(e.key);
       activeCalls.set(e.key, entry);
     }
@@ -1757,7 +1814,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     perform(e, callHost).then((reply) => {
       if (entry.done) return;
       entry.done = true;
-      if (e.key && activeCalls.get(e.key) === entry) activeCalls.delete(e.key);
+      if (isKeyed && activeCalls.get(e.key) === entry) activeCalls.delete(e.key);
       if (reply === NO_REPLY) endCall(e.cb);
       else dispatchBytes(e.cb, reply, e);
     });
@@ -1858,6 +1915,9 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     file: (id) => files.get(id) ?? null,
     element: (selector) => dom.element?.(selector, root) ?? null,
     root: () => root,
+    // Ensure a bubbling event has its delegated listener registered on `root`
+    // before a feature attaches its own listener to `root` (e.g. onLinkClick).
+    delegate: (name) => { if (DELEGATED_EVENTS.has(name)) ensureDelegated(name); },
     addFile: (file) => {
       const id = fileIds.next++;
       files.set(id, file);
@@ -2037,11 +2097,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     alive = false;
     for (const id of compositionTimers) clearTimeout(id);
     compositionTimers.clear();
-    for (const entry of activeCalls.values()) {
-      entry.done = true;
-      entry.controller.abort();
-    }
-    activeCalls.clear();
+    for (const name of delegatedEvents) root.removeEventListener?.(name, delegatedListener);
     for (const cleanup of subCleanups.values()) cleanup();
     subCleanups.clear();
     featurePorts.clear();
