@@ -35,6 +35,14 @@ Effect(msg) := [
 	## and 1 for failed, then the answer (see Wire) or the reason as UTF-8.
 	Call(Str, List(U8), Box((List(U8) -> Box(msg)))),
 
+	## Like `Call`, with a cancellation key. Starting another call with the
+	## same key (or emitting `Cancel(key)`) aborts the in-flight call and
+	## discards its reply.
+	CallKeyed(Str, Str, List(U8), Box((List(U8) -> Box(msg)))),
+
+	## Cancel any in-flight `CallKeyed` effect with the given key.
+	Cancel(Str),
+
 	## message drained to the browser console (see `Console.log`)
 	ConsoleLog(Str),
 
@@ -69,6 +77,19 @@ Effect(msg) := [
 						},
 					),
 				)
+			CallKeyed(k, id, args, cb) =>
+				CallKeyed(
+					k,
+					id,
+					args,
+					Box.box(
+						|answer_bytes| {
+							inner = Box.unbox(cb)
+							Box.box(f(Box.unbox(inner(answer_bytes))))
+						},
+					),
+				)
+			Cancel(k) => Cancel(k)
 			ConsoleLog(message) => ConsoleLog(message)
 			Send(id, args) => Send(id, args)
 		}
@@ -130,8 +151,42 @@ Effect(msg) := [
 	identity = |effect|
 		match effect {
 			Call(marked, args, _) => { id: plain(marked), args }
+			CallKeyed(_, marked, args, _) => { id: plain(marked), args }
+			Cancel(_) => { id: "", args: [] }
 			Send(marked, args) => { id: plain(marked), args }
 			ConsoleLog(message) => { id: "", args: message.to_utf8() }
+		}
+
+	## Attach or replace a cancellation key on a `Call` or `CallKeyed` effect.
+	## When another effect with the same key starts, or `Effect.cancel` is
+	## returned with the same key, the in-flight call is aborted and its stale
+	## reply is discarded. Passing an empty key or calling this on `Send`,
+	## `ConsoleLog`, or `Cancel` is a no-op.
+	with_key : Effect(msg), Str -> Effect(msg)
+	with_key = |effect, k|
+		if k.is_empty() {
+			effect
+		} else {
+			match effect {
+				Call(marked, args, cb) => CallKeyed(k, marked, args, cb)
+				CallKeyed(_, marked, args, cb) => CallKeyed(k, marked, args, cb)
+				Cancel(_) => effect
+				ConsoleLog(_) => effect
+				Send(_, _) => effect
+			}
+		}
+
+	## Cancel an in-flight keyed effect by key. A no-op if no call with that
+	## key is active.
+	cancel : Str -> Effect(msg)
+	cancel = |k| Cancel(k)
+
+	## The cancellation key attached to an effect, if any.
+	key : Effect(msg) -> Try(Str, [Unkeyed])
+	key = |effect|
+		match effect {
+			CallKeyed(k, _, _, _) => Ok(k)
+			_ => Err(Unkeyed)
 		}
 
 	## For a custom effect. Run your own JavaScript by its name, and get its
@@ -271,4 +326,39 @@ expect {
 	none : List(Effect(U64))
 	none = []
 	Effect.map_all(none, |n| n + 1).len() == 0
+}
+
+# `with_key` attaches/replaces a key on Call/CallKeyed and is a no-op on empty
+# keys and non-call effects.
+expect Effect.call("my_app/fetch", [1], |_| 0).key() == Err(Unkeyed)
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("k1").key() == Ok("k1")
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("k1").with_key("k2").key() == Ok("k2")
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("").key() == Err(Unkeyed)
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("k1").with_key("").key() == Ok("k1")
+expect Effect.send("my_app/ping", [2]).with_key("k1").key() == Err(Unkeyed)
+expect Effect.cancel("k1").with_key("k2").key() == Err(Unkeyed)
+expect {
+	logged : Effect(Str)
+	logged = ConsoleLog("hi")
+	logged.with_key("k1").key() == Err(Unkeyed)
+}
+
+# `identity` preserves the underlying id/args for keyed calls and returns empty
+# for Cancel.
+expect Effect.call("my_app/fetch", [3, 4], |_| 0).with_key("k1").identity() == { id: "my_app/fetch", args: [3, 4] }
+expect Effect.cancel("k1").identity() == { id: "", args: [] }
+
+# `map` preserves the key on CallKeyed and passes Cancel through.
+expect {
+	match Effect.call("my_app/fetch", [9], |reply| reply.len()).with_key("search").map(|n| n + 10) {
+		CallKeyed(k, marked, args, cb) =>
+			k == "search" and plain(marked) == "my_app/fetch" and args == [9] and Box.unbox(Box.unbox(cb)([0, 1, 2])) == 13
+		_ => Bool.False
+	}
+}
+expect {
+	match Effect.cancel("search").map(|n| n + 1) {
+		Cancel(k) => k == "search"
+		_ => Bool.False
+	}
 }

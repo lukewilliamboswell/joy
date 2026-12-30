@@ -25,15 +25,24 @@ function answer(status, headers, body) {
 }
 
 // A timeout aborts the request and answers status 1, any other network or
-// body failure answers 0.
-function fetchHttp({ method, url, headers }, body, timeoutMs) {
-  const opts = { method, headers };
+// body failure answers 0. An external signal aborts the request without
+// marking it as timed out.
+function fetchHttp({ method, url, headers }, body, timeoutMs, signal) {
+  const controller = new AbortController();
+  const opts = { method, headers, signal: controller.signal };
   if (body !== null) opts.body = body;
   let timer = null;
   let timedOut = false;
-  if (timeoutMs > 0) {
-    const controller = new AbortController();
-    opts.signal = controller.signal;
+  let onAbort = null;
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      onAbort = () => controller.abort();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  if (timeoutMs > 0 && !controller.signal.aborted) {
     timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   }
   return fetch(url, opts)
@@ -43,14 +52,17 @@ function fetchHttp({ method, url, headers }, body, timeoutMs) {
       return answer(resp.status, respHeaders, body);
     })
     .catch(() => answer(timedOut ? 1 : 0, [], new Uint8Array()))
-    .finally(() => clearTimeout(timer));
+    .finally(() => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    });
 }
 
 //// effect joy/http/send needs fetch_http
-defineEffect('joy/http/send', (args) => {
+defineEffect('joy/http/send', (args, host) => {
   const request = readRequest(args);
   const body = args.bytes();
-  return fetchHttp(request, body.length > 0 ? body : null, args.u64());
+  return fetchHttp(request, body.length > 0 ? body : null, args.u64(), host.signal);
 });
 
 //// effect joy/http/send_file needs fetch_http
@@ -63,5 +75,5 @@ defineEffect('joy/http/send_file', (args, host) => {
   const file = host.file(fileId);
   if (!file) return answer(0, [], new Uint8Array()); // an unknown file never completes
   const slice = len > 0 ? file.slice(start, start + len) : start > 0 ? file.slice(start) : file;
-  return fetchHttp(request, slice, timeoutMs);
+  return fetchHttp(request, slice, timeoutMs, host.signal);
 });

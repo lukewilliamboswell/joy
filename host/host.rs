@@ -485,6 +485,8 @@ type AttrTag = abi::AttributeType52Tag;
 type Cmd = abi::CmdType36;
 type CmdTag = abi::CmdType36Tag;
 type CallPayload = abi::CmdType36CallPayload;
+type CallKeyedPayload = abi::CmdType36CallKeyedPayload;
+type CancelPayload = abi::CmdType36CancelPayload;
 type SendPayload = abi::CmdType36SendPayload;
 /// `Sub(msg)`: a nominal record `{ id : Str, args : List(U8), on_event :
 /// Box(List(U8) -> Box(msg)) }` (fields in layout order: by name).
@@ -2596,18 +2598,31 @@ unsafe fn str_from_parts(ptr: usize, len: usize) -> RocStr {
 //   LISTEN START: [3, slot, id_ptr, id_len, args_ptr, args_len]
 //                     (from sync_subs; events go to dispatch_sub_bytes)
 //   SUB STOP:     [4, slot]   (from sync_subs)
+//   CALL KEYED:   [5, cb, key_ptr, key_len, id_ptr, id_len, args_ptr, args_len]
+//                     (like CALL, cancelled by key on supersede or CANCEL)
+//   CANCEL:       [6, key_ptr, key_len]
+//                     (abort any active CALL KEYED with this key)
 // Strings and bytes are pushed as host-owned copies (the effect list that
 // produced them is dropped right after queuing); `effects_clear` frees them
 // once JS has decoded the batch.
 const CMD_STRIDE: usize = size_of::<Cmd>();
 const CMD_DISC_OFFSET: usize = offset_of!(Cmd, tag);
 const CMD_CALL: u8 = CmdTag::Call as u8;
+const CMD_CALL_KEYED: u8 = CmdTag::CallKeyed as u8;
+const CMD_CANCEL: u8 = CmdTag::Cancel as u8;
 const CMD_CONSOLE_LOG: u8 = CmdTag::ConsoleLog as u8;
 const CMD_SEND: u8 = CmdTag::Send as u8;
 // Call(Str id, List(U8) args, Box callback).
 const CALL_ID: usize = offset_of!(CallPayload, _0);
 const CALL_ARGS: usize = offset_of!(CallPayload, _1);
 const CALL_CB: usize = offset_of!(CallPayload, _2);
+// CallKeyed(Str key, Str id, List(U8) args, Box callback).
+const CALL_KEYED_KEY: usize = offset_of!(CallKeyedPayload, _0);
+const CALL_KEYED_ID: usize = offset_of!(CallKeyedPayload, _1);
+const CALL_KEYED_ARGS: usize = offset_of!(CallKeyedPayload, _2);
+const CALL_KEYED_CB: usize = offset_of!(CallKeyedPayload, _3);
+// Cancel(Str key).
+const CANCEL_KEY: usize = offset_of!(CancelPayload, _0);
 // Send(Str id, List(U8) args).
 const SEND_ID: usize = offset_of!(SendPayload, _0);
 const SEND_ARGS: usize = offset_of!(SendPayload, _1);
@@ -2622,6 +2637,8 @@ const EFFECT_CALL: u32 = 1;
 const EFFECT_SEND: u32 = 2;
 const EFFECT_LISTEN_START: u32 = 3;
 const EFFECT_SUB_STOP: u32 = 4;
+const EFFECT_CALL_KEYED: u32 = 5;
+const EFFECT_CANCEL: u32 = 6;
 
 static mut EFFECTS_PTR: usize = 0;
 static mut EFFECTS_CAP: usize = 0;
@@ -2674,6 +2691,20 @@ unsafe fn run_cmds<T>(cmds: &abi::RocList<T>) {
                 push_effect_str(c + CALL_ID);
                 let args = &*((c + CALL_ARGS) as *const abi::RocListWith<u8, false>);
                 push_effect_copy(args.elements as usize, args.length);
+            }
+            CMD_CALL_KEYED => {
+                let cb = read_u32(c + CALL_KEYED_CB) as usize;
+                incref(cb); // held by JS until the reply dispatches or is cancelled
+                push_effect(EFFECT_CALL_KEYED);
+                push_effect(cb as u32);
+                push_effect_str(c + CALL_KEYED_KEY);
+                push_effect_str(c + CALL_KEYED_ID);
+                let args = &*((c + CALL_KEYED_ARGS) as *const abi::RocListWith<u8, false>);
+                push_effect_copy(args.elements as usize, args.length);
+            }
+            CMD_CANCEL => {
+                push_effect(EFFECT_CANCEL);
+                push_effect_str(c + CANCEL_KEY);
             }
             CMD_SEND => {
                 push_effect(EFFECT_SEND);
@@ -2983,6 +3014,13 @@ pub extern "C" fn effects_clear() {
             i += 1;
             if kind == EFFECT_SUB_STOP {
                 i += 1; // slot
+            } else if kind == EFFECT_CALL_KEYED {
+                i += 1; // callback
+                i = free_effect_copy(w, i); // key
+                i = free_effect_copy(w, i); // id
+                i = free_effect_copy(w, i); // args
+            } else if kind == EFFECT_CANCEL {
+                i = free_effect_copy(w, i); // key
             } else {
                 if kind != EFFECT_SEND {
                     i += 1; // callback or slot
