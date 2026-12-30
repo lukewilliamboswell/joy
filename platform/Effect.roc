@@ -19,7 +19,7 @@
 ## - [Effect.map] and [Effect.map_all], for an app split into pages or parts.
 ## - [Effect.call], [Effect.send] and [Effect.reply], for a custom effect: a
 ##   browser feature Joy lacks, with JavaScript of your own.
-## - [Effect.identity], for tests.
+## - [Effect.identity], [Effect.describe] and [Effect.deliver], for tests.
 ##
 ## ## Why an effect is a value
 ##
@@ -187,6 +187,47 @@ Effect(msg) := [
 		match effect {
 			CallKeyed(k, _, _, _) => Ok(k)
 			_ => Err(Unkeyed)
+		}
+
+	## For tests. Hand a `Call` or `CallKeyed` effect its reply bytes, the way
+	## Joy does, and get the message it makes. Returns `Err(NotACall)` for
+	## `Send`, `ConsoleLog`, or `Cancel` effects.
+	##
+	## ```roc
+	## expect {
+	##     effect = Effect.call("my_app/echo", [], |reply| reply.len())
+	##     effect.deliver([0, 1, 2]) == Ok(3)
+	## }
+	## ```
+	deliver : Effect(msg), List(U8) -> Try(msg, [NotACall])
+	deliver = |effect, reply_bytes|
+		match effect {
+			Call(_, _, cb) | CallKeyed(_, _, _, cb) => {
+				inner = Box.unbox(cb)
+				Ok(Box.unbox(inner(reply_bytes)))
+			}
+			_ => Err(NotACall)
+		}
+
+	## For tests. Inspect what kind of effect this is, without exposing Joy's
+	## internal marker or boxed callback.
+	##
+	## ```roc
+	## expect {
+	##     match Effect.send("my_app/vibrate", [1]).describe() {
+	##         Send({ id, args }) => id == "my_app/vibrate" and args == [1]
+	##         _ => Bool.False
+	##     }
+	## }
+	## ```
+	describe : Effect(msg) -> [Call({ id : Str, args : List(U8) }), Send({ id : Str, args : List(U8) }), Log(Str), Cancel(Str)]
+	describe = |effect|
+		match effect {
+			Call(marked, args, _) => Call({ id: plain(marked), args })
+			CallKeyed(_, marked, args, _) => Call({ id: plain(marked), args })
+			Send(marked, args) => Send({ id: plain(marked), args })
+			ConsoleLog(message) => Log(message)
+			Cancel(k) => Cancel(k)
 		}
 
 	## For a custom effect. Run your own JavaScript by its name, and get its
@@ -358,6 +399,60 @@ expect {
 }
 expect {
 	match Effect.cancel("search").map(|n| n + 1) {
+		Cancel(k) => k == "search"
+		_ => Bool.False
+	}
+}
+
+expect {
+	effect = Effect.call("my_app/echo", [4, 5], |reply| reply.len())
+	effect.deliver([0, 9, 8, 7]) == Ok(4)
+}
+
+expect {
+	effect = Effect.call("my_app/echo", [4, 5], |reply| reply.len()).with_key("req")
+	effect.deliver([0, 9, 8, 7]) == Ok(4)
+}
+
+expect {
+	effect : Effect(Str)
+	effect = Effect.send("my_app/vibrate", [1])
+	effect.deliver([0]) == Err(NotACall)
+}
+
+expect {
+	effect : Effect(Str)
+	effect = ConsoleLog("hello")
+	effect.deliver([0]) == Err(NotACall)
+}
+
+expect {
+	match Effect.call("my_app/echo", [4, 5], |reply| reply.len()).describe() {
+		Call({ id, args }) => id == "my_app/echo" and args == [4, 5]
+		_ => Bool.False
+	}
+}
+
+expect {
+	effect : Effect(Str)
+	effect = Effect.send("my_app/vibrate", [1, 2])
+	match effect.describe() {
+		Send({ id, args }) => id == "my_app/vibrate" and args == [1, 2]
+		_ => Bool.False
+	}
+}
+
+expect {
+	effect : Effect(Str)
+	effect = ConsoleLog("booted")
+	match effect.describe() {
+		Log(message) => message == "booted"
+		_ => Bool.False
+	}
+}
+
+expect {
+	match Effect.cancel("search").describe() {
 		Cancel(k) => k == "search"
 		_ => Bool.False
 	}
