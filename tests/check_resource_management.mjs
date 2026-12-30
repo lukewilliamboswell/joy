@@ -419,10 +419,10 @@ test('crypto: digest_file rejects oversized file slices cleanly before arrayBuff
   );
   assert.equal(readCalled, false);
 
-  // Out-of-bounds range is also rejected cleanly.
-  const badRange = new WireReader(new WireWriter().str('SHA-256').u32(id).u64(90 * 1024 * 1024).u64(20 * 1024 * 1024).done());
+  // An explicit slice larger than MAX_DIGEST_BYTES is rejected cleanly.
+  const tooLargeSlice = new WireReader(new WireWriter().str('SHA-256').u32(id).u64(0).u64(70 * 1024 * 1024).done());
   assert.throws(
-    () => cryptoFeature.effects.get('joy/crypto/digest_file')(badRange, host),
+    () => cryptoFeature.effects.get('joy/crypto/digest_file')(tooLargeSlice, host),
     (err) => err instanceof RangeError,
   );
 });

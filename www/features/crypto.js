@@ -75,13 +75,12 @@ defineEffect('joy/crypto/digest_file', (args, host) => {
     !Number.isSafeInteger(start) ||
     !Number.isSafeInteger(len) ||
     start < 0 ||
-    len < 0 ||
-    start > fileSize ||
-    (len > 0 && len > fileSize - start)
+    len < 0
   ) {
     throw new RangeError('digest file range out of bounds');
   }
-  const sliceSize = len > 0 ? len : fileSize - start;
+  const available = Math.max(0, fileSize - start);
+  const sliceSize = len > 0 ? Math.min(len, available) : available;
   if (sliceSize > MAX_DIGEST_BYTES) {
     throw new RangeError(`digest slice exceeds ${MAX_DIGEST_BYTES} bytes`);
   }
