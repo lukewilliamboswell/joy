@@ -69,29 +69,36 @@ async function readBody(resp, maxBytes) {
 }
 
 // A timeout aborts the request and answers status 1, an oversized response
-// answers 2, and any other network or body failure answers 0.
-function fetchHttp({ method, url, headers }, body, timeoutMs, maxBytes = 0, unmountSignal = null) {
+// answers 2, and any other network or body failure answers 0. External signals
+// abort the request without marking it as timed out.
+function fetchHttp({ method, url, headers }, body, timeoutMs, maxBytes = 0, signal = null, unmountSignal = null) {
   const MAX_TIMEOUT_MS = 600_000;
-  const opts = { method, headers };
+  const controller = new AbortController();
+  const opts = { method, headers, signal: controller.signal };
   if (body !== null) opts.body = body;
   let timer = null;
   let timedOut = false;
   let onAbort = null;
+  let onUnmount = null;
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      onAbort = () => controller.abort();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  if (unmountSignal) {
+    if (unmountSignal.aborted) {
+      controller.abort();
+    } else {
+      onUnmount = () => controller.abort();
+      unmountSignal.addEventListener('abort', onUnmount, { once: true });
+    }
+  }
   const clampedTimeout = timeoutMs > 0 ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : 0;
-  const controller = clampedTimeout > 0 || unmountSignal ? new AbortController() : null;
-  if (controller) {
-    opts.signal = controller.signal;
-    if (clampedTimeout > 0) {
-      timer = setTimeout(() => { timedOut = true; controller.abort(); }, clampedTimeout);
-    }
-    if (unmountSignal) {
-      if (unmountSignal.aborted) {
-        controller.abort();
-      } else {
-        onAbort = () => controller.abort();
-        unmountSignal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
+  if (clampedTimeout > 0 && !controller.signal.aborted) {
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, clampedTimeout);
   }
   return fetch(url, opts)
     .then(async (resp) => {
@@ -103,7 +110,8 @@ function fetchHttp({ method, url, headers }, body, timeoutMs, maxBytes = 0, unmo
     .catch(() => answer(timedOut ? 1 : 0, [], new Uint8Array()))
     .finally(() => {
       if (timer !== null) clearTimeout(timer);
-      if (onAbort !== null) unmountSignal.removeEventListener('abort', onAbort);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      if (unmountSignal && onUnmount) unmountSignal.removeEventListener('abort', onUnmount);
     });
 }
 
@@ -113,7 +121,7 @@ defineEffect('joy/http/send', (args, host) => {
   const body = args.bytes();
   const timeoutMs = args.u64();
   const maxBytes = args.u64();
-  return fetchHttp(request, body.length > 0 ? body : null, timeoutMs, maxBytes, host.unmountSignal);
+  return fetchHttp(request, body.length > 0 ? body : null, timeoutMs, maxBytes, host.signal, host.unmountSignal);
 });
 
 //// effect joy/http/send_file needs fetch_http
@@ -137,5 +145,5 @@ defineEffect('joy/http/send_file', (args, host) => {
     return answer(0, [], new Uint8Array());
   }
   const slice = len > 0 ? file.slice(start, start + len) : start > 0 ? file.slice(start) : file;
-  return fetchHttp(request, slice, timeoutMs, 0, host.unmountSignal);
+  return fetchHttp(request, slice, timeoutMs, 0, host.signal, host.unmountSignal);
 });

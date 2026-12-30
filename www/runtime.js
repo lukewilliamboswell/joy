@@ -1506,7 +1506,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // anything, because executing them (js_alloc, dispatch_*) may grow wasm
   // memory and detach the views. The kinds (see the effect queue in
   // host.rs): 1 a feature call, 2 a feature send, 3 a subscription's start,
-  // 4 its stop.
+  // 4 its stop, 5 a keyed feature call, 6 cancel by key.
   function parseEffects() {
     const n = exports.effects_len();
     if (n === 0) return [];
@@ -1517,6 +1517,17 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
       const kind = w[i++];
       if (kind === 4) {
         effects.push({ kind, id: w[i++] });
+      } else if (kind === 6) {
+        const key = str(w[i++], w[i++]);
+        effects.push({ kind, key });
+      } else if (kind === 5) {
+        const cb = w[i++];
+        const key = str(w[i++], w[i++]);
+        const sent = str(w[i++], w[i++]);
+        const effect = plainId(sent);
+        const argsPtr = w[i++], argsLen = w[i++];
+        const args = argsLen > 0 ? new Uint8Array(memory.buffer, argsPtr, argsLen).slice() : new Uint8Array();
+        effects.push(effect === null ? { kind, key, cb, id: cb, effect: sent, args, unmarked: true } : { kind, key, cb, id: cb, effect, args });
       } else if (kind >= 1 && kind <= 3) {
         const first = kind === 2 ? 0 : w[i++]; // the callback, or the subscription's slot
         const sent = str(w[i++], w[i++]);
@@ -1704,25 +1715,49 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     else startEffect(e);
   }
 
+  // Active keyed calls (Effect.with_key): key -> { cb, controller, done }.
+  const activeCalls = new Map();
+
+  function cancelKey(key) {
+    const entry = activeCalls.get(key);
+    if (!entry) return;
+    activeCalls.delete(key);
+    entry.done = true;
+    entry.controller.abort();
+    endCall(entry.cb);
+  }
+
   function startEffect(e) {
-    if (e.kind === 1) {
+    if (e.kind === 1 || e.kind === 5) {
       callFeature(e);
     } else if (e.kind === 2) {
       sendFeature(e);
     } else if (e.kind === 3) {
       listenFeature(e);
+    } else if (e.kind === 6) {
+      cancelKey(e.key);
     } else {
       subCleanups.get(e.id)?.();
       subCleanups.delete(e.id);
     }
   }
 
-  // An effect that answers (Effect.call): run it and reply with a status
-  // byte, 0 for done and 1 for failed, then the answer (see Wire) or the
-  // reason (see failureReason). An effect that answers NO_REPLY ends
+  // An effect that answers (Effect.call / Effect.with_key): run it and reply
+  // with a status byte, 0 for done and 1 for failed, then the answer (see Wire)
+  // or the reason (see failureReason). An effect that answers NO_REPLY ends
   // without an answer, and its callback is released.
   function callFeature(e) {
-    perform(e).then((reply) => {
+    const controller = new AbortController();
+    const entry = { cb: e.cb, controller, done: false };
+    if (e.key) {
+      cancelKey(e.key);
+      activeCalls.set(e.key, entry);
+    }
+    const callHost = { ...featureHost, signal: controller.signal };
+    perform(e, callHost).then((reply) => {
+      if (entry.done) return;
+      entry.done = true;
+      if (e.key && activeCalls.get(e.key) === entry) activeCalls.delete(e.key);
       if (reply === NO_REPLY) endCall(e.cb);
       else dispatchBytes(e.cb, reply, e);
     });
@@ -1730,8 +1765,8 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
 
   // Run an effect's JavaScript, for its reply as the platform reads it, or
   // NO_REPLY.
-  function perform(e) {
-    return new Promise((resolve) => resolve(runById(e))).then(
+  function perform(e, host = featureHost) {
+    return new Promise((resolve) => resolve(runById(e, host))).then(
       (answer) => (answer === NO_REPLY ? NO_REPLY : framed(0, answer)),
       (err) => {
         // The app is told as of any failure, and the console says what an
@@ -1757,12 +1792,12 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // Run the JavaScript an effect names. What it left of its arguments is
   // said once it is done, as its Roc and its JavaScript then disagree on
   // what is passed.
-  function runById(e) {
+  function runById(e, host = featureHost) {
     if (e.unmarked) throw unmarked(e.effect);
     const run = definedEffects.get(e.effect);
     if (run === undefined) throw missing(e.effect);
     const args = new WireReader(e.args);
-    const answer = run(args, featureHost);
+    const answer = run(args, host);
     Promise.resolve(answer).then(() => unread(e.effect, args), () => {});
     return answer;
   }
@@ -1983,6 +2018,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     // then `alive` turns any other in-flight completion into a no-op.
     unmountController.abort();
     for (const hook of unmountHooks.splice(0)) hook();
+    for (const key of [...activeCalls.keys()]) cancelKey(key);
     cleanupSubtree(root);
     stop();
     outPorts.clear();
@@ -2001,6 +2037,11 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     alive = false;
     for (const id of compositionTimers) clearTimeout(id);
     compositionTimers.clear();
+    for (const entry of activeCalls.values()) {
+      entry.done = true;
+      entry.controller.abort();
+    }
+    activeCalls.clear();
     for (const cleanup of subCleanups.values()) cleanup();
     subCleanups.clear();
     featurePorts.clear();
