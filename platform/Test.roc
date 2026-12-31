@@ -6,6 +6,10 @@
 ## [Test.deliver_sub] and [Test.tick_sub], and inspect state with [Test.model],
 ## [Test.logs], [Test.navigations], [Test.pending_http], [Test.pending_timers],
 ## [Test.port_sends] and [Test.focused].
+##
+## [Effect.with_key] replaces the previous call with that key, even when
+## one call is a timer and the other is HTTP. [Effect.cancel] removes the
+## pending call, so advancing time or answering it cannot update the app.
 import Console
 import DOM
 import Effect
@@ -190,8 +194,30 @@ record_effects = |session, effects|
 	effects.fold(session, record_effect)
 
 record_effect : Test.Session(model, msg), Effect(msg) -> Test.Session(model, msg)
-record_effect = |Session.(state), effect|
+record_effect = |session, effect| {
+	active = match effect.key() {
+		Ok(key) => cancel_key(session, key)
+		Err(Unkeyed) => session
+	}
+	record_active(active, effect)
+}
+
+## The runtime owns one active call per key across all effect kinds.
+cancel_key : Test.Session(model, msg), Str -> Test.Session(model, msg)
+cancel_key = |Session.(state), key|
+	Session.(
+		{
+			..state,
+			pending_http: state.pending_http.drop_if(|entry| entry.effect.key() == Ok(key)),
+			pending_timers: state.pending_timers.drop_if(|timer| timer.effect.key() == Ok(key)),
+		},
+	)
+
+record_active : Test.Session(model, msg), Effect(msg) -> Test.Session(model, msg)
+record_active = |Session.(state), effect|
 	match effect.describe() {
+		Cancel(key) => cancel_key(Session.(state), key)
+
 		Log(message) =>
 			Session.({ ..state, logs: state.logs.append(message) })
 
@@ -612,4 +638,56 @@ expect {
 	}
 	s = Test.advance_time(Test.start(chain_app, ""), 300)
 	Test.model(s) == 11 and Test.now_ms(s) == 300 and Test.pending_timers(s).is_empty()
+}
+
+## A replacement retires only the previous call with that key. Cancellation hides even a late reply.
+expect {
+	session = Test.start(
+		{
+			init: |_| (
+				"idle",
+				[
+					Http.get("/first", |_| "first").with_key("search"),
+					Http.get("/unkeyed", |_| "unkeyed"),
+					Http.get("/other", |_| "other").with_key("detail"),
+					Http.get("/second", |_| "second").with_key("search"),
+				],
+			),
+			update: |_model, msg| (msg, [Effect.cancel("search")]),
+			subscriptions: |_| [],
+		},
+		"",
+	)
+	paths = |s| Test.pending_http(s).map(|request| request.uri)
+	stopped = Test.send(session, "stop")
+	late = Test.respond_http(stopped, "/second", { status: 200, body: [], headers: [] })
+	paths(session) == ["/unkeyed", "/other", "/second"]
+		and paths(stopped) == ["/unkeyed", "/other"]
+		and late.map_ok(Test.model) == Err(NoMatchingRequest("/second"))
+		and Test.fail_http(session, "/first", Timeout).map_ok(Test.model) == Err(NoMatchingRequest("/first"))
+}
+
+## Timers and HTTP calls share the same key space, even within one effect batch.
+expect {
+	session = Test.start(
+		{
+			init: |_| (
+				"idle",
+				[
+					Time.after(5, |_| "cancelled").with_key("stopped"),
+					Effect.cancel("stopped"),
+					Http.get("/old", |_| "old").with_key("active"),
+					Time.after(10, |_| "new").with_key("active"),
+					Time.after(15, |_| "old timer").with_key("refresh"),
+					Http.get("/new", |_| "refresh").with_key("refresh"),
+				],
+			),
+			update: |_model, msg| (msg, []),
+			subscriptions: |_| [],
+		},
+		"",
+	)
+	Test.pending_http(session).map(|request| request.uri) == ["/new"]
+		and Test.pending_timers(session) == [{ fire_at: 10, kind: After }]
+		and Test.model(Test.advance_time(session, 20)) == "new"
 }
