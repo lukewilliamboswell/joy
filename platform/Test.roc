@@ -5,7 +5,8 @@
 ## [Test.respond_http], [Test.fail_http], [Test.advance_time],
 ## [Test.deliver_sub_exact] and [Test.tick_sub], and inspect state with [Test.model],
 ## [Test.logs], [Test.navigations], [Test.pending_http], [Test.pending_timers],
-## [Test.port_sends] and [Test.focused].
+## [Test.port_sends] and [Test.focused]. Use [Test.replay] for a list of
+## typed steps that also need to observe custom sends and subscriptions.
 ##
 ## [Effect.with_key] replaces the previous call with that key, even when
 ## one call is a timer and the other is HTTP. [Effect.cancel] removes the
@@ -46,6 +47,7 @@ Test := [].{
 	## clock, pending HTTP requests and timers, and recorded side effects.
 	Session(model, msg) := {
 		model : model,
+		trace : Trace,
 		update : model, msg -> (model, List(Effect(msg))),
 		subscriptions : model -> List(Sub(msg)),
 		now_ms : U64,
@@ -59,38 +61,57 @@ Test := [].{
 		port_sends : List(PortSend),
 	}
 
+	Program(model, msg) : {
+		init : Str -> (model, List(Effect(msg))),
+		update : model, msg -> (model, List(Effect(msg))),
+		subscriptions : model -> List(Sub(msg)),
+	}
+
+	## Effects sent to the host and changes in the sources it listens to.
+	## Two listeners with the same identity share one source.
+	Observation : [Sent({ id : Str, args : List(U8) }), Started(Sub.Identity), Stopped(Sub.Identity)]
+
+	Run(model, msg, context) : { session : Session(model, msg), context : context }
+	ReplayError(issue) : [StartupFailed(issue), StepFailed({ index : U64, reason : issue }), SessionReplaced]
+
+	## Run typed steps from any scenario compiler. The app's adapter interprets
+	## each step with the ordinary session helpers and can query its real view.
+	## `observe` receives sends and source changes at startup and after each
+	## step, in order, before the next step runs. The harness discards these
+	## observations after handing them over. Errors identify the failing step
+	## (zero-based) without including its arguments or the model. Advance
+	## the supplied session. Replacing it with [Test.start] would lose
+	## observations, so doing so returns `Err(SessionReplaced)`.
+	replay : {
+		program : Program(model, msg),
+		flags : Str,
+		context : context,
+		steps : List(step),
+		observe : context, Observation -> Try(context, issue),
+		advance : Run(model, msg, context), step -> Try(Run(model, msg, context), issue),
+	} -> Try(Run(model, msg, context), ReplayError(issue))
+	replay = |{ program, flags, context, steps, observe, advance }| {
+		session = start_session(program, flags, Recording({ events: [], active: [] }))
+		var $run = flush({ run: { context, session }, observe, at: Startup })?
+		var $index = 0.U64
+		for step in steps {
+			next = advance($run, step) ? |reason| StepFailed({ index: $index, reason })
+			$run = flush({ run: next, observe, at: Step($index) })?
+			$index = $index + 1
+		}
+		Session.(finished) = $run.session
+		Ok({ context: $run.context, session: Session.({ ..finished, trace: Quiet }) })
+	}
+
 	## Start a test session from an app's `init`, `update`, and
 	## `subscriptions` functions and its initial flags string.
-	start : { init : Str -> (model, List(Effect(msg))), update : model, msg -> (model, List(Effect(msg))), subscriptions : model -> List(Sub(msg)) }, Str -> Session(model, msg)
-	start = |program, flags| {
-		(initial_model, effects) = (program.init)(flags)
-		base = Session.(
-			{
-				model: initial_model,
-				update: program.update,
-				subscriptions: program.subscriptions,
-				now_ms: 0,
-				next_timer_id: 0,
-				pending_http: [],
-				pending_timers: [],
-				intervals: [],
-				logs: [],
-				navigations: [],
-				focus_requests: [],
-				port_sends: [],
-			},
-		)
-		sync_intervals(record_effects(base, effects))
-	}
+	start : Program(model, msg), Str -> Session(model, msg)
+	start = |program, flags| start_session(program, flags, Quiet)
 
 	## Send a message through `update`, recording any returned effects and
 	## syncing active `Time.every` subscriptions.
 	send : Session(model, msg), msg -> Session(model, msg)
-	send = |Session.(state), msg| {
-		(next_model, effects) = (state.update)(state.model, msg)
-		updated = Session.({ ..state, model: next_model })
-		sync_intervals(record_effects(updated, effects))
-	}
+	send = |session, msg| sync_subscriptions(apply_message(session, msg))
 
 	## Complete the first pending HTTP request matching `matcher` (exact URI,
 	## HTTP method, `"METHOD URI"`, or URI substring) with `response`, and feed
@@ -154,14 +175,15 @@ Test := [].{
 	tick_sub = |Session.(state), interval_ms| {
 		now = state.now_ms.to_i64_wrap()
 		matching = (state.subscriptions)(state.model).keep_if(|sub| Time.as_every(sub) == Ok(interval_ms))
-		matching.fold(
+		updated = matching.fold(
 			Session.(state),
 			|s, sub|
 				match Time.tick(sub, now) {
-					Ok(msg) => send(s, msg)
+					Ok(msg) => apply_message(s, msg)
 					Err(_) => s
 				},
 		)
+		sync_subscriptions(updated)
 	}
 
 	## The app's current model.
@@ -199,10 +221,87 @@ Test := [].{
 	now_ms = |Session.(state)| state.now_ms
 }
 
-## Snapshot the matching callbacks before an update can replace the subscriptions.
+Trace : [Quiet, Recording({ events : List(Test.Observation), active : List(Sub.Identity) })]
+
+flush : {
+	run : Test.Run(model, msg, context),
+	observe : context, Test.Observation -> Try(context, issue),
+	at : [Startup, Step(U64)],
+} -> Try(Test.Run(model, msg, context), Test.ReplayError(issue))
+flush = |{ run: { context, session: Session.(state) }, observe, at }| match state.trace {
+	Quiet => Err(SessionReplaced)
+	Recording(trace) => {
+		next = trace.events.fold_try(context, observe) ? |reason| match at {
+			Startup => StartupFailed(reason)
+			Step(index) => StepFailed({ index, reason })
+		}
+		Ok({ context: next, session: Session.({ ..state, trace: Recording({ ..trace, events: [] }) }) })
+	}
+}
+
+## Start new sources in declaration order, then retire the old ones.
+## A changed or duplicated callback leaves its source alive.
+record_sources : Trace, List(Sub(msg)) -> Trace
+record_sources = |trace, subscriptions| match trace {
+	Quiet => Quiet
+	Recording(previous) => {
+		prior = Set.from_list(previous.active)
+		var $seen = Set.empty()
+		var $active = []
+		var $events = previous.events
+		for sub in subscriptions {
+			identity = sub.identity()
+			if !$seen.contains(identity) {
+				$seen = $seen.insert(identity)
+				$active = $active.append(identity)
+				if !prior.contains(identity) {
+					$events = $events.append(Started(identity))
+				}
+			}
+		}
+		for identity in previous.active {
+			if !$seen.contains(identity) {
+				$events = $events.append(Stopped(identity))
+			}
+		}
+		Recording({ active: $active, events: $events })
+	}
+}
+
+start_session : Test.Program(model, msg), Str, Trace -> Test.Session(model, msg)
+start_session = |program, flags, trace| {
+	(initial_model, effects) = (program.init)(flags)
+	base = Session.(
+		{
+			model: initial_model,
+			trace,
+			update: program.update,
+			subscriptions: program.subscriptions,
+			now_ms: 0,
+			next_timer_id: 0,
+			pending_http: [],
+			pending_timers: [],
+			intervals: [],
+			logs: [],
+			navigations: [],
+			focus_requests: [],
+			port_sends: [],
+		},
+	)
+	sync_subscriptions(record_effects(base, effects))
+}
+
+apply_message : Test.Session(model, msg), msg -> Test.Session(model, msg)
+apply_message = |Session.(state), msg| {
+	(next_model, effects) = (state.update)(state.model, msg)
+	record_effects(Session.({ ..state, model: next_model }), effects)
+}
+
+## One source can have several callbacks. The browser takes them from
+## the old view and synchronizes subscriptions once after the batch.
 fire_subs : Test.Session(model, msg), List(Sub(msg)), List(U8) -> Test.Session(model, msg)
 fire_subs = |session, matching, event_bytes|
-	matching.fold(session, |s, sub| Test.send(s, sub.deliver(event_bytes)))
+	sync_subscriptions(matching.fold(session, |s, sub| apply_message(s, sub.deliver(event_bytes))))
 
 # --- Effect recording ---
 
@@ -211,10 +310,17 @@ record_effects = |session, effects|
 	effects.fold(session, record_effect)
 
 record_effect : Test.Session(model, msg), Effect(msg) -> Test.Session(model, msg)
-record_effect = |session, effect| {
+record_effect = |Session.(state), effect| {
+	traced = match state.trace {
+		Quiet => Session.(state)
+		Recording(trace) => match effect.describe() {
+			Send(sent) => Session.({ ..state, trace: Recording({ ..trace, events: trace.events.append(Sent(sent)) }) })
+			_ => Session.(state)
+		}
+	}
 	active = match effect.key() {
-		Ok(key) => cancel_key(session, key)
-		Err(Unkeyed) => session
+		Ok(key) => cancel_key(traced, key)
+		Err(Unkeyed) => traced
 	}
 	record_active(active, effect)
 }
@@ -384,10 +490,12 @@ insert_timer = |timers, timer| {
 	}
 }
 
-sync_intervals : Test.Session(model, msg) -> Test.Session(model, msg)
-sync_intervals = |Session.(state)| {
+sync_subscriptions : Test.Session(model, msg) -> Test.Session(model, msg)
+sync_subscriptions = |Session.(state)| {
+	subscriptions = (state.subscriptions)(state.model)
+	trace = record_sources(state.trace, subscriptions)
 	active_ms =
-		(state.subscriptions)(state.model)
+		subscriptions
 			.keep_oks(Time.as_every)
 			.drop_if(|ms| ms == 0)
 			.fold([], |acc, ms| if (acc.contains(ms)) acc else acc.append(ms))
@@ -403,7 +511,7 @@ sync_intervals = |Session.(state)| {
 					acc.append({ interval_ms: ms, next_at: state.now_ms + ms.to_u64() })
 				},
 		)
-	Session.({ ..state, intervals: next_intervals })
+	Session.({ ..state, trace, intervals: next_intervals })
 }
 
 next_interval_idx : List(PendingInterval), U64 -> Try((U64, PendingInterval), [None])
@@ -744,4 +852,61 @@ expect {
 		and late.map_ok(Test.model) == Err(NoMatchingSubscription)
 		and Test.deliver_sub_exact(start, { ..target, args: [3] }, [7]).map_ok(Test.model) == Err(NoMatchingSubscription)
 		and Test.model(Test.deliver_sub(start, target.id, [7])) == ["first", "second", "also second"]
+}
+
+## One event with two handlers sends both effects and synchronizes sources
+## once. A transient source from the first handler never reaches the host.
+expect {
+	source = |id| Sub.listen("test/job", [id], |_| Answered)
+	program = {
+		init: |_| (0.U8, [Effect.send("test/ready", [])]),
+		update: |value, Answered| (value + 1, [Effect.send("test/value", [value])]),
+		subscriptions: |value| match value {
+			0 => [source(0), source(0)]
+			_ => [source(value)]
+		},
+	}
+	answer = |run, identity| {
+		next = Test.deliver_sub_exact(run.session, identity, [])?
+		Ok({ ..run, session: next })
+	}
+	config = {
+		program,
+		flags: "",
+		steps: [source(0).identity()],
+		context: [],
+		observe: |events, event| Ok(events.append(event)),
+		advance: answer,
+	}
+	result = Test.replay(config).map_ok(|run| (Test.model(run.session), run.context))
+	want = [
+		Sent({ id: "test/ready", args: [] }),
+		Started(source(0).identity()),
+		Sent({ id: "test/value", args: [0.U8] }),
+		Sent({ id: "test/value", args: [1.U8] }),
+		Started(source(2).identity()),
+		Stopped(source(0).identity()),
+	]
+	late = Test.replay({ ..config, steps: [source(0).identity(), source(0).identity()] }).map_ok(|run| Test.model(run.session))
+	result == Ok((2, want)) and late == Err(StepFailed({ index: 1, reason: NoMatchingSubscription }))
+}
+
+## A scenario reports errors from either startup or the triggering step.
+## An adapter that replaces the session cannot silently lose observations.
+expect {
+	config = {
+		program: test_app,
+		flags: "",
+		steps: [Inc, Focus("#field")],
+		context: {},
+		observe: |_, event| match event {
+			Sent(_) => Err(UnexpectedSend)
+			_ => Ok({})
+		},
+		advance: |run, msg| Ok({ ..run, session: Test.send(run.session, msg) }),
+	}
+	observe = |scenario| Test.replay(scenario).map_ok(|run| run.context)
+	observe(config) == Err(StepFailed({ index: 1, reason: UnexpectedSend }))
+		and observe({ ..config, observe: |_, _| Err(UnexpectedSend) }) == Err(StartupFailed(UnexpectedSend))
+		and observe({ ..config, advance: |run, _| Ok({ ..run, session: Test.start(test_app, "") }) }) == Err(SessionReplaced)
 }

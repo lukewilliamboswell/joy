@@ -152,6 +152,13 @@ $ ./examples.roc             # the suite of each example that has one (examples/
 
 `./tests.roc` and `./e2e.roc` build at `--opt=dev`, the quickest while you work. Add `--opt=speed` to test the builds an app ships with. CI runs every level, and each one builds into its own `build/<opt>/`.
 
+**Native scenarios** can use `pf.Test.replay` to drive typed steps through the app's own `init`, `update` and `subscriptions`. The adapter supplies two functions.
+
+* `advance` receives the current test session, the adapter's context and one step. Query the app's view using `html.Query`, send a message or respond to an effect with the usual `pf.Test` helpers.
+* `observe` updates the context when the app sends a command or starts or stops a subscription. Use `Test.deliver_sub_exact` with the identity from `Started` to answer a particular source. Listeners sharing that identity receive the answer together.
+
+The result identifies the first failing step by its zero-based index. Map it to the source location in the original scenario. Keep checks that depend on real focus, layout and browser APIs in the browser suite.
+
 **The fake-DOM harnesses** in `tests/` mount the built apps on a fake DOM and cover the app and runtime logic.
 
 * They find elements the way the browser suite does: by role and accessible name, label or test id (`byRole`, `byLabel` and `byTestId` in `tests/fakedom.mjs`).
