@@ -3,7 +3,7 @@
 ##
 ## Start a session with [Test.start], drive it with [Test.send],
 ## [Test.respond_http], [Test.fail_http], [Test.advance_time],
-## [Test.deliver_sub] and [Test.tick_sub], and inspect state with [Test.model],
+## [Test.deliver_sub_exact] and [Test.tick_sub], and inspect state with [Test.model],
 ## [Test.logs], [Test.navigations], [Test.pending_http], [Test.pending_timers],
 ## [Test.port_sends] and [Test.focused].
 ##
@@ -127,12 +127,24 @@ Test := [].{
 		advance_loop(Session.(state), target_ms)
 	}
 
-	## Fire every subscription whose id matches `sub_id` with raw event bytes,
-	## feeding each resulting message through `update` in order.
+	## Broadcast to every source named `sub_id`, regardless of its arguments.
+	## Use [Test.deliver_sub_exact] for a particular request.
 	deliver_sub : Session(model, msg), Str, List(U8) -> Session(model, msg)
 	deliver_sub = |Session.(state), sub_id, event_bytes| {
 		matching = (state.subscriptions)(state.model).keep_if(|sub| sub.identity().id == sub_id)
-		matching.fold(Session.(state), |s, sub| send(s, sub.deliver(event_bytes)))
+		fire_subs(Session.(state), matching, event_bytes)
+	}
+
+	## Fire the source identified by [Sub.identity]. All callbacks sharing it
+	## receive the event in declaration order, as they do in the browser.
+	## A missing or retired source returns `Err(NoMatchingSubscription)`.
+	deliver_sub_exact : Session(model, msg), Sub.Identity, List(U8) -> Try(Session(model, msg), [NoMatchingSubscription])
+	deliver_sub_exact = |Session.(state), identity, event_bytes| {
+		matching = (state.subscriptions)(state.model).keep_if(|sub| sub.identity() == identity)
+		if matching.is_empty() {
+			return Err(NoMatchingSubscription)
+		}
+		Ok(fire_subs(Session.(state), matching, event_bytes))
 	}
 
 	## Fire every `Time.every` subscription matching `interval_ms` at the
@@ -186,6 +198,11 @@ Test := [].{
 	now_ms : Session(model, msg) -> U64
 	now_ms = |Session.(state)| state.now_ms
 }
+
+## Snapshot the matching callbacks before an update can replace the subscriptions.
+fire_subs : Test.Session(model, msg), List(Sub(msg)), List(U8) -> Test.Session(model, msg)
+fire_subs = |session, matching, event_bytes|
+	matching.fold(session, |s, sub| Test.send(s, sub.deliver(event_bytes)))
 
 # --- Effect recording ---
 
@@ -690,4 +707,41 @@ expect {
 	Test.pending_http(session).map(|request| request.uri) == ["/new"]
 		and Test.pending_timers(session) == [{ fire_at: 10, kind: After }]
 		and Test.model(Test.advance_time(session, 20)) == "new"
+}
+
+## Delivering to one source fires all its callbacks in declaration order, even if the first update removes it.
+expect {
+	first = Sub.listen("example/task", [1], |_| "first")
+	second = Sub.listen(
+		"example/task",
+		[2],
+		|bytes| if bytes == [7] {
+			"second"
+		} else {
+			"wrong bytes"
+		},
+	)
+	other = Sub.listen("example/other", [2], |_| "other")
+	start = Test.start(
+		{
+			init: |_| ([], []),
+			update: |seen, message| (seen.append(message), []),
+			subscriptions: |seen| if seen.is_empty() {
+				[first, second, other, second.map(|word| "also ${word}")]
+			} else {
+				[]
+			},
+		},
+		"",
+	)
+	target = second.identity()
+	received = Test.deliver_sub_exact(start, target, [7])
+	late = match received {
+		Ok(next) => Test.deliver_sub_exact(next, target, [7])
+		Err(error) => Err(error)
+	}
+	received.map_ok(Test.model) == Ok(["second", "also second"])
+		and late.map_ok(Test.model) == Err(NoMatchingSubscription)
+		and Test.deliver_sub_exact(start, { ..target, args: [3] }, [7]).map_ok(Test.model) == Err(NoMatchingSubscription)
+		and Test.model(Test.deliver_sub(start, target.id, [7])) == ["first", "second", "also second"]
 }
