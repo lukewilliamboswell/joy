@@ -95,9 +95,10 @@ Test := [].{
 		var $run = flush({ run: { context, session }, observe, at: Startup })?
 		var $index = 0.U64
 		for step in steps {
-			next = advance($run, step) ? |reason| StepFailed({ index: $index, reason })
-			$run = flush({ run: next, observe, at: Step($index) })?
-			$index = $index + 1
+			index = $index
+			next = advance($run, step) ? |reason| StepFailed({ index, reason })
+			$run = flush({ run: next, observe, at: Step(index) })?
+			$index = index + 1
 		}
 		Session.(finished) = $run.session
 		Ok({ context: $run.context, session: Session.({ ..finished, trace: Quiet }) })
