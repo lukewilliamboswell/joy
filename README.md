@@ -159,6 +159,8 @@ $ ./examples.roc             # the suite of each example that has one (examples/
 
 The result identifies the first failing step by its zero-based index. Map it to the source location in the original scenario. Keep checks that depend on real focus, layout and browser APIs in the browser suite.
 
+For a native runner that reads scenario files, use a CLI platform and import Joy from the source checkout as a package, for example `pf: "../joy/platform/package.roc"`. This exposes the same Roc modules as the browser platform without linking the Wasm host. Keep the app's `html` dependency identical to the one in the package header.
+
 **The fake-DOM harnesses** in `tests/` mount the built apps on a fake DOM and cover the app and runtime logic.
 
 * They find elements the way the browser suite does: by role and accessible name, label or test id (`byRole`, `byLabel` and `byTestId` in `tests/fakedom.mjs`).
