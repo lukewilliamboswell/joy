@@ -214,6 +214,7 @@ tests = [
 	("--version names the release, unreleased in a checkout", version!),
 	("dev serves the pages of a project without a server", dev_serves_pages!),
 	("dev rebuilds what a change reaches and tells the pages", dev_rebuilds!),
+	("dev keeps the newest diagnostic when a broken bundle rebuilds unchanged", dev_reports!),
 	("dev rebuilds every bundle a shared module reaches, and only those", dev_shared_module!),
 	("dev tells a page that opened early when the first builds land", dev_early_page!),
 	("dev survives a save while builds wait for their turn", dev_quick_saves!),
@@ -273,7 +274,7 @@ tests = [
 
 # Fixtures
 
-html_package = "https://github.com/niclas-ahden/joy-html/releases/download/0.18.0/6XAQypURmG12GNMHHZmjcXVGtctYy52mmPZoaUMWejRK.tar.zst"
+html_package = "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst"
 
 ## The platform of the fixture servers, the one ./joy is built on.
 cli_platform = "https://github.com/niclas-ahden/joy-cli-platform/releases/download/0.2.0/3pkYUi1YDYkRBL4T5FayF5BfvNaDHQzArdvHMiww2xR6.tar.zst"
@@ -1421,6 +1422,37 @@ dev_rebuilds! = |ctx| {
 	check(dev4.out.split_on("built cart").len() == 2, "an edit to catalog rebuilt cart:\n${dev4.out}")?
 	_ = stop_dev!(dev4)?
 	Ok({})
+}
+
+## Saving cart also retries catalog. An identical error must not overtake
+## cart's report on a live page or when a new page connects.
+dev_reports! : Ctx => Try({}, [Failed(Str)])
+dev_reports! = |ctx| {
+	bundle!(ctx, "client/cart.roc", "cart")?
+	bundle!(ctx, "client/catalog.roc", "catalog")?
+	dev = start_dev!(ctx, ["--port", "0"], [])?
+	ready = wait_for!(wait_for!(dev, "built cart", 1)?, "built catalog", 1)?
+	port = port_after(ready.out, "Starting on http://localhost")?
+	events = expect_event!(listen!(port)?, "hello", 1)?
+	break_bundle! = |name, problem| {
+		file = "client/${name}.roc"
+		write!(ctx, file, app_source(platform_from(ctx, file), "\"bundle\"", "", "${problem} = "))?
+		Ok({})
+	}
+	break_bundle!("catalog", "missing_catalog")?
+	first = expect_seen!(events, "missing_catalog")?
+	break_bundle!("cart", "missing_cart")?
+	broken = wait_for!(wait_for!(ready, "cart failed:", 1)?, "catalog failed:", 2)?
+	second = expect_seen!(first, "missing_cart")?
+	greeting = expect_seen!(listen!(port)?, "missing_cart")?
+	break_bundle!("cart", "changed_cart")?
+	changed = expect_seen!(second, "changed_cart")?
+	bundle!(ctx, "client/cart.roc", "fixed")?
+	done = expect_event!(changed, "reload", 1)?
+	_ = stop_dev!(broken)?
+	names = |seen| seen.split_on("event: failed\ndata: ").drop_first(1).map(|part| part.split_on("\n").first() ?? "")
+	check(names(done.seen) == ["catalog", "cart", "cart"], "unexpected live reports: ${Str.inspect(names(done.seen))}")?
+	check(names(greeting.seen) == ["catalog", "cart"], "unexpected greeting: ${Str.inspect(names(greeting.seen))}")
 }
 
 dev_shared_module! : Ctx => Try({}, [Failed(Str)])
@@ -2684,7 +2716,7 @@ effect_checks! = |ctx| {
 
 	# The custom effects are a module of their own, handed what they may use
 	# and nothing else. runtime.js loads it by its hashed name.
-	contains(runtime, "export default ({ defineEffect, defineSubscription, WireWriter }) => {")?
+	contains(runtime, "export default ({ defineEffect, defineSubscription, WireWriter, NO_REPLY, effectError }) => {")?
 	joys = read!(ctx, "dist/client/runtime.js")?
 	lacks(joys, "defineEffect('project/buzz_once'")?
 	contains(joys, "loadCustomEffects(() => import('./effects.")?

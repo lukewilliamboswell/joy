@@ -5,9 +5,25 @@
 // Sections as in media.js: an app's runtime.js holds the ones its wasm uses.
 
 //// effect joy/time/after
-defineEffect('joy/time/after', (args) => {
+defineEffect('joy/time/after', (args, host) => {
   const ms = args.u32();
-  return new Promise((resolve) => setTimeout(() => resolve(new WireWriter().i64(Date.now())), ms));
+  return new Promise((resolve) => {
+    const signal = host.signal;
+    if (signal?.aborted) {
+      resolve(NO_REPLY);
+      return;
+    }
+    let handle = null;
+    const onAbort = () => {
+      clearTimeout(handle);
+      resolve(NO_REPLY);
+    };
+    handle = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(new WireWriter().i64(Date.now()));
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 });
 
 //// subscription joy/time/every

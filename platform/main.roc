@@ -5,7 +5,7 @@ platform ""
 		view : Model -> Html(Msg),
 		subscriptions : Model -> List(Sub(Msg))
 	}
-	exposes [Effect, Sub, Wire, Http, Time, Keyboard, Console, DOM, Navigation, Clipboard, Port, WebCrypto, Media]
+	exposes [Effect, Sub, Wire, Http, Time, Keyboard, Console, DOM, Navigation, Clipboard, Port, WebCrypto, Media, Lazy, Test]
 	packages {
 		# The Html/Attribute tree types live in the joy-html package so
 		# apps and view packages (e.g. joy-carousel) see the same nominal
@@ -13,7 +13,7 @@ platform ""
 		# this exact URL and `import html.Html`. It must be the same URL, or
 		# the app's Html is a different nominal type than the one `view`
 		# is required to return.
-		html: "https://github.com/niclas-ahden/joy-html/releases/download/0.18.0/6XAQypURmG12GNMHHZmjcXVGtctYy52mmPZoaUMWejRK.tar.zst",
+		html: "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst",
 	}
 	provides {
 		"roc_init": init_for_host,
@@ -66,6 +66,7 @@ platform ""
 				"js_alloc",
 				"heap_used",
 				"dealloc_miss",
+				"alloc_stat",
 				"lazy_forces",
 				"lazy_entries",
 				"patch_ops",
@@ -94,6 +95,8 @@ import Port
 import WebCrypto
 import Media
 import Wire
+import Lazy
+import Test
 
 # The host holds the model as an opaque `Box(Model)` between calls, and every
 # event handler and effect callback as an opaque box, so it never needs to

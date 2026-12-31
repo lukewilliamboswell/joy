@@ -20,7 +20,8 @@ await mount({ wasm: bytes, root, flags: '', dom: fakeDom });
 expect('init', htmlBare(root).includes('Outer 0, inner 0'), true);
 
 const outer = root.children[0];
-expect('outer div listens for click', outer.listenerCount('click'), 1);
+expect('click listener is delegated to root', root.listenerCount('click'), 1);
+expect('outer div has no direct click listener', outer.listenerCount('click'), 0);
 
 // One bubbled click: the button first, then the div, like a browser would.
 const clickThrough = (label) => {

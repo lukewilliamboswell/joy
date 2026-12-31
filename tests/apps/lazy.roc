@@ -1,5 +1,5 @@
 app [Model, Msg, init, subscriptions, update, view] {
-	html: "https://github.com/niclas-ahden/joy-html/releases/download/0.18.0/6XAQypURmG12GNMHHZmjcXVGtctYy52mmPZoaUMWejRK.tar.zst",
+	html: "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst",
 	pf: platform "../../platform/main.roc",
 }
 
@@ -49,8 +49,11 @@ import pf.Time
 #      is a new value on every render and never compares equal. So is any
 #      argument built during the render (a mapped list, an interpolated
 #      string): safe, but never skips.
-#   3. Produce the surrounding Msg type inside the region. Wrapping a lazy
-#      region in `Html.map` rebuilds the thunk every render and defeats it.
+#   3. For a child with its own message type, import pf.Lazy and prepare
+#      the mapping once at module scope (see lazy_map.roc):
+#          cards = Lazy.map(|msg| CardClicked(msg), Cards.view)
+#      Then call cards(model.rows) in the parent view. Wrapping a lazy
+#      region in Html.map rebuilds the thunk on every render.
 #
 # Run it from the repo root with `./watch.roc examples/lazy.roc` and open
 # http://localhost:8000 (run `await import('/perf.js')` in the devtools

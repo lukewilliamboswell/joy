@@ -153,7 +153,10 @@ Sub(msg) := { id : Str, args : List(U8), on_event : Box((List(U8) -> Box(msg))) 
 	listen : Id, List(U8), (List(U8) -> msg) -> Sub(msg)
 	listen = |Id.(marked), args, on_event| Sub.({ id: marked, args: args, on_event: Box.box(|bytes| Box.box(on_event(bytes))) })
 
-	## For tests. What a subscription listens to: its name and its arguments.
+	## The browser shares a source between callbacks with this same name and arguments.
+	Identity : { id : Str, args : List(U8) }
+
+	## For tests. Pass the identity to [Test.deliver_sub_exact] to fire just this source.
 	##
 	## ```roc
 	## expect {
@@ -161,7 +164,7 @@ Sub(msg) := { id : Str, args : List(U8), on_event : Box((List(U8) -> Box(msg))) 
 	##     sub.identity().id == "joy/time/every"
 	## }
 	## ```
-	identity : Sub(msg) -> { id : Str, args : List(U8) }
+	identity : Sub(msg) -> Identity
 	identity = |Sub.({ id, args, on_event: _ })| { id: plain(id), args: args }
 
 	## For tests. Hand a subscription an event, the way Joy does, and get the

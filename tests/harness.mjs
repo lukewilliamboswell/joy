@@ -70,8 +70,9 @@ export const expectAtMost = (label, got, max) => {
 // replacement), moves (a kept node re-inserted elsewhere), removals,
 // bindings (listeners attached), propWrites (live properties pinned back after
 // an event, see restoreControl in www/runtime.js). Then patchSetText, patchReplace,
-// patchAttrs, patchReorder, patchRefresh (ops emitted by the differ), and
-// lazyForces.
+// patchAttrs, patchReorder, patchRefresh (ops emitted by the differ),
+// lazyForces, and when `alloc_stat` is exported: allocs, deallocs, reallocs,
+// requestedBytes, liveAllocs, liveBytes, peakLiveBytes, reallocsMoved, jsAllocs.
 
 // A fake DOM that counts the mutations made through it. `counts` is live.
 export function countingDom(base = fakeDom) {
@@ -83,10 +84,10 @@ export function countingDom(base = fakeDom) {
   const live = (node) => node.parent !== null && node.parent.tag !== '#frag';
   const dom = {
     ...base,
-    createElement: (tag) => { counts.elements += 1; return base.createElement(tag); },
+    createElement: (tag, ns) => { counts.elements += 1; return base.createElement(tag, ns); },
     createText: (s) => { counts.textNodes += 1; return base.createText(s); },
     setAttr: (node, k, v) => { counts.attrWrites += 1; base.setAttr(node, k, v); },
-    removeAttr: (node, k) => { counts.attrRemovals += 1; base.removeAttr(node, k); },
+    removeAttr: (node, k, exact) => { counts.attrRemovals += 1; base.removeAttr(node, k, exact); },
     setText: (node, s) => { counts.textWrites += 1; base.setText(node, s); },
     insertBefore: (parent, node, anchor) => {
       if (live(node)) counts.moves += 1; else counts.inserts += 1;
@@ -99,7 +100,7 @@ export function countingDom(base = fakeDom) {
     },
     remove: (node) => { if (node.parent) counts.removals += 1; base.remove(node); },
     clear: (node) => { counts.removals += node.children.length; base.clear(node); },
-    on: (node, event, fn) => { counts.bindings += 1; base.on(node, event, fn); },
+    on: (node, event, fn) => { counts.bindings += 1; return base.on(node, event, fn); },
     setProp: (node, k, v) => { counts.propWrites += 1; base.setProp(node, k, v); },
   };
   return { dom, counts };
@@ -110,6 +111,7 @@ export function meter(app, counted) {
   if (typeof ex.patch_ops !== 'function') {
     throw new Error('meter: this wasm has no patch_ops export, rebuild it with ./build.roc');
   }
+  const hasAllocStat = typeof ex.alloc_stat === 'function';
   const snapshot = () => ({
     ...counted.counts,
     patchSetText: ex.patch_ops(0),
@@ -118,6 +120,17 @@ export function meter(app, counted) {
     patchReorder: ex.patch_ops(3),
     patchRefresh: ex.patch_ops(4),
     lazyForces: ex.lazy_forces(),
+    ...(hasAllocStat ? {
+      allocs: Number(ex.alloc_stat(0)),
+      deallocs: Number(ex.alloc_stat(1)),
+      reallocs: Number(ex.alloc_stat(2)),
+      requestedBytes: Number(ex.alloc_stat(3)),
+      liveAllocs: Number(ex.alloc_stat(4)),
+      liveBytes: Number(ex.alloc_stat(5)),
+      peakLiveBytes: Number(ex.alloc_stat(6)),
+      reallocsMoved: Number(ex.alloc_stat(7)),
+      jsAllocs: Number(ex.alloc_stat(8)),
+    } : {}),
   });
   let marked = snapshot();
   const delta = () => {

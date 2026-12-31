@@ -62,7 +62,7 @@ const unanswered = [];
 const body = new Map();
 globalThis.fetch = (url, opts) => {
   sent.push(`${opts?.method ?? 'GET'} ${url}`);
-  const language = opts?.headers?.['Accept-Language'];
+  const language = opts?.headers?.get ? opts.headers.get('Accept-Language') : opts?.headers?.['Accept-Language'];
   const text = language ? `hello in ${language}` : `quote from ${url}`;
   return new Promise((resolve, reject) => unanswered.push({
     respond: () => resolve({

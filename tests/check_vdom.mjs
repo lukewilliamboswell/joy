@@ -38,7 +38,8 @@ expect('value attribute mirrored into the live property', textInput.value, 'v0')
 expect('checked attribute mirrored into the live property', checkbox.checked, true);
 expect('link href set', link.attrs.get('href'), 'https://example.com');
 expect('list at start', htmlBare(root).includes('<ul><li>one</li><li>two</li><li>three</li></ul>'), true);
-expect('one click listener bound on target', target.listenerCount('click'), 1);
+expect('click listener delegated to root', root.listenerCount('click'), 1);
+expect('no direct click listener on target', target.listenerCount('click'), 0);
 
 target.listeners.click();
 expect('armed handler dispatches once', clicksShown(), '1');
@@ -64,7 +65,8 @@ expect('first li reused across the insert', find(root, 'one') === liOne, true);
 
 target.listeners.click();
 expect('removed handler is inert', clicksShown(), '1');
-expect('still only one DOM listener on target', target.listenerCount('click'), 1);
+expect('still only one delegated click listener on root', root.listenerCount('click'), 1);
+expect('still no direct click listener on target', target.listenerCount('click'), 0);
 
 // The user re-checks the box before the next render.
 checkbox.checked = true;
@@ -80,7 +82,7 @@ expect('checkbox is host-controlled again', checkbox.checked, true);
 expect('link href restored', link.attrs.get('href'), 'https://example.com');
 expect('list shrank', htmlBare(root).includes('<ul><li>one</li><li>three</li></ul>'), true);
 expect('first li survived the removals', find(root, 'one') === liOne, true);
-expect('re-added handler did not double-bind', target.listenerCount('click'), 1);
+expect('re-added handler did not double-bind', root.listenerCount('click'), 1);
 
 target.listeners.click();
 expect('re-added handler dispatches exactly once', clicksShown(), '2');

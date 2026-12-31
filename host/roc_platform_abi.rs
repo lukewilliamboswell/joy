@@ -908,6 +908,23 @@ pub struct CmdType36CallPayload {
     pub _2: RocErasedCallable,
 }
 
+/// Payload struct for CallKeyed variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType36CallKeyedPayload {
+    pub _0: RocStr,
+    pub _1: RocStr,
+    pub _2: RocListWith<u8, false>,
+    pub _3: RocErasedCallable,
+}
+
+/// Payload struct for Cancel variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType36CancelPayload {
+    pub _0: RocStr,
+}
+
 /// Payload struct for ConsoleLog variant.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -928,8 +945,10 @@ pub struct CmdType36SendPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdType36Tag {
     Call = 0,
-    ConsoleLog = 1,
-    Send = 2,
+    CallKeyed = 1,
+    Cancel = 2,
+    ConsoleLog = 3,
+    Send = 4,
 }
 
 /// Tag union: Cmd
@@ -944,16 +963,18 @@ pub struct CmdType36 {
 #[derive(Clone, Copy)]
 pub union CmdType36Payload {
     pub call: core::mem::ManuallyDrop<CmdType36CallPayload>,
+    pub call_keyed: core::mem::ManuallyDrop<CmdType36CallKeyedPayload>,
+    pub cancel: core::mem::ManuallyDrop<CmdType36CancelPayload>,
     pub console_log: core::mem::ManuallyDrop<CmdType36ConsoleLogPayload>,
     pub send: core::mem::ManuallyDrop<CmdType36SendPayload>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CmdType36>() == 64, "CmdType36 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType36>() == 88, "CmdType36 size mismatch");
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::align_of::<CmdType36>() == 8, "CmdType36 alignment mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<CmdType36>() == 32, "CmdType36 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType36>() == 44, "CmdType36 size mismatch");
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::align_of::<CmdType36>() == 4, "CmdType36 alignment mismatch");
 
@@ -1232,6 +1253,23 @@ pub struct CmdType66CallPayload {
     pub _2: RocErasedCallable,
 }
 
+/// Payload struct for CallKeyed variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType66CallKeyedPayload {
+    pub _0: RocStr,
+    pub _1: RocStr,
+    pub _2: RocListWith<u8, false>,
+    pub _3: RocErasedCallable,
+}
+
+/// Payload struct for Cancel variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType66CancelPayload {
+    pub _0: RocStr,
+}
+
 /// Payload struct for ConsoleLog variant.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1252,8 +1290,10 @@ pub struct CmdType66SendPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdType66Tag {
     Call = 0,
-    ConsoleLog = 1,
-    Send = 2,
+    CallKeyed = 1,
+    Cancel = 2,
+    ConsoleLog = 3,
+    Send = 4,
 }
 
 /// Tag union: Cmd
@@ -1268,16 +1308,18 @@ pub struct CmdType66 {
 #[derive(Clone, Copy)]
 pub union CmdType66Payload {
     pub call: core::mem::ManuallyDrop<CmdType66CallPayload>,
+    pub call_keyed: core::mem::ManuallyDrop<CmdType66CallKeyedPayload>,
+    pub cancel: core::mem::ManuallyDrop<CmdType66CancelPayload>,
     pub console_log: core::mem::ManuallyDrop<CmdType66ConsoleLogPayload>,
     pub send: core::mem::ManuallyDrop<CmdType66SendPayload>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CmdType66>() == 64, "CmdType66 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType66>() == 88, "CmdType66 size mismatch");
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::align_of::<CmdType66>() == 8, "CmdType66 alignment mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<CmdType66>() == 32, "CmdType66 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType66>() == 44, "CmdType66 size mismatch");
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::align_of::<CmdType66>() == 4, "CmdType66 alignment mismatch");
 
@@ -1337,6 +1379,23 @@ pub struct CmdType84CallPayload {
     pub _2: RocErasedCallable,
 }
 
+/// Payload struct for CallKeyed variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType84CallKeyedPayload {
+    pub _0: RocStr,
+    pub _1: RocStr,
+    pub _2: RocListWith<u8, false>,
+    pub _3: RocErasedCallable,
+}
+
+/// Payload struct for Cancel variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType84CancelPayload {
+    pub _0: RocStr,
+}
+
 /// Payload struct for ConsoleLog variant.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1357,8 +1416,10 @@ pub struct CmdType84SendPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdType84Tag {
     Call = 0,
-    ConsoleLog = 1,
-    Send = 2,
+    CallKeyed = 1,
+    Cancel = 2,
+    ConsoleLog = 3,
+    Send = 4,
 }
 
 /// Tag union: Cmd
@@ -1373,16 +1434,18 @@ pub struct CmdType84 {
 #[derive(Clone, Copy)]
 pub union CmdType84Payload {
     pub call: core::mem::ManuallyDrop<CmdType84CallPayload>,
+    pub call_keyed: core::mem::ManuallyDrop<CmdType84CallKeyedPayload>,
+    pub cancel: core::mem::ManuallyDrop<CmdType84CancelPayload>,
     pub console_log: core::mem::ManuallyDrop<CmdType84ConsoleLogPayload>,
     pub send: core::mem::ManuallyDrop<CmdType84SendPayload>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CmdType84>() == 64, "CmdType84 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType84>() == 88, "CmdType84 size mismatch");
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::align_of::<CmdType84>() == 8, "CmdType84 alignment mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<CmdType84>() == 32, "CmdType84 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType84>() == 44, "CmdType84 size mismatch");
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::align_of::<CmdType84>() == 4, "CmdType84 alignment mismatch");
 
@@ -1597,6 +1660,23 @@ pub struct CmdType114CallPayload {
     pub _2: RocErasedCallable,
 }
 
+/// Payload struct for CallKeyed variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType114CallKeyedPayload {
+    pub _0: RocStr,
+    pub _1: RocStr,
+    pub _2: RocListWith<u8, false>,
+    pub _3: RocErasedCallable,
+}
+
+/// Payload struct for Cancel variant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdType114CancelPayload {
+    pub _0: RocStr,
+}
+
 /// Payload struct for ConsoleLog variant.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1617,8 +1697,10 @@ pub struct CmdType114SendPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdType114Tag {
     Call = 0,
-    ConsoleLog = 1,
-    Send = 2,
+    CallKeyed = 1,
+    Cancel = 2,
+    ConsoleLog = 3,
+    Send = 4,
 }
 
 /// Tag union: Cmd
@@ -1633,16 +1715,18 @@ pub struct CmdType114 {
 #[derive(Clone, Copy)]
 pub union CmdType114Payload {
     pub call: core::mem::ManuallyDrop<CmdType114CallPayload>,
+    pub call_keyed: core::mem::ManuallyDrop<CmdType114CallKeyedPayload>,
+    pub cancel: core::mem::ManuallyDrop<CmdType114CancelPayload>,
     pub console_log: core::mem::ManuallyDrop<CmdType114ConsoleLogPayload>,
     pub send: core::mem::ManuallyDrop<CmdType114SendPayload>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CmdType114>() == 64, "CmdType114 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType114>() == 88, "CmdType114 size mismatch");
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::align_of::<CmdType114>() == 8, "CmdType114 alignment mismatch");
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<CmdType114>() == 32, "CmdType114 size mismatch");
+const _: () = assert!(core::mem::size_of::<CmdType114>() == 44, "CmdType114 size mismatch");
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::align_of::<CmdType114>() == 4, "CmdType114 alignment mismatch");
 

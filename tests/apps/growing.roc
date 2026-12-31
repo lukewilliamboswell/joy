@@ -3,7 +3,7 @@
 # one before it, which is the pattern an allocator has to give back what it
 # freed for, or the app's memory grows with every update it ever made.
 app [Model, Msg, init, subscriptions, update, view] {
-	html: "https://github.com/niclas-ahden/joy-html/releases/download/0.18.0/6XAQypURmG12GNMHHZmjcXVGtctYy52mmPZoaUMWejRK.tar.zst",
+	html: "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst",
 	pf: platform "../../platform/main.roc",
 }
 

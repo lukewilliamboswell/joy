@@ -451,9 +451,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // instead of widening every node's record.
   const nodeVis = new WeakMap(); // node -> { margin, key, id, disconnect }
 
-  // Live visibility observers. cleanupSubtree exists only to disconnect
-  // these, and most apps never use on_visible, so the count lets every
-  // discard-time subtree walk be skipped outright.
+  // Skip discard-time walks when only delegated handlers are in use.
   let visCount = 0;
 
   // Attach or re-arm a visibility observer. A fresh observer reports the
@@ -587,7 +585,11 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // `here` is the event when this runs inside its own listener.
   function deliverAll(fires, here) {
     if (fires.length === 1 && here !== undefined) {
-      deliver(fires[0], here);
+      // Under event delegation, `here.currentTarget` is `root`; pass the
+      // matched handler's node so hot-reload recording identifies the source.
+      const fire = fires[0];
+      const from = here.currentTarget === fire.node ? here : { currentTarget: fire.node, type: here.type };
+      deliver(fire, from);
     } else {
       together(() => {
         fires.forEach((fire, i) => deliver(fire, { currentTarget: fire.node, type: fire.domEvent.type, together: i > 0 }));
@@ -622,20 +624,104 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // input skips, and runs it once the current task is over: after a
   // trailing input has delivered what it carries, since pinning first would
   // revert text the app has not seen.
+  // Pending compositionend pin timers, cleared on stop/unmount.
+  const compositionTimers = new Set();
   const compositionListener = (domEvent) => {
     const node = domEvent.currentTarget;
-    setTimeout(() => {
+    const id = setTimeout(() => {
+      compositionTimers.delete(id);
       if (!alive) return;
       restoreControl(node);
       pinTarget(domEvent, node);
     });
+    compositionTimers.add(id);
+  };
+
+  // Bubbling UI/form events are bound once on `root` (one listener per event
+  // type per app) rather than once per element. Non-bubbling events (focus,
+  // blur, scroll, mouseenter/mouseleave, compositionend, etc.) and any event
+  // outside this list bind directly on the element via `domListener`.
+  const DELEGATED_EVENTS = new Set([
+    'click', 'dblclick', 'auxclick', 'contextmenu',
+    'mousedown', 'mouseup', 'mousemove', 'mouseover', 'mouseout',
+    'pointerdown', 'pointerup', 'pointermove', 'pointerover', 'pointerout', 'pointercancel',
+    'touchstart', 'touchend', 'touchmove', 'touchcancel',
+    'keydown', 'keyup', 'keypress',
+    'input', 'beforeinput', 'change', 'submit', 'reset',
+    'focusin', 'focusout',
+    'wheel',
+    'drag', 'dragstart', 'dragend', 'dragover', 'dragenter', 'dragleave', 'drop',
+    'copy', 'cut', 'paste',
+  ]);
+  // The adapter can wrap a handler or attach it outside the node. In
+  // that case only its disposer knows which registration to remove.
+  // Capture the node here: a hot reload can change the runtime's root.
+  function bind(node, name, listener) {
+    const off = dom.on(node, name, listener);
+    return typeof off === 'function' ? off : () => node.removeEventListener?.(name, listener);
+  }
+
+  function releaseListener(off) {
+    try { off(); } catch {
+      // A faulty adapter must not keep the remaining listeners alive.
+      console.error('Joy: the DOM adapter failed to remove an event listener.');
+    }
+  }
+
+  const delegatedEvents = new Map(); // name -> disposer on the current root
+  function ensureDelegated(name) {
+    if (!delegatedEvents.has(name)) {
+      delegatedEvents.set(name, bind(root, name, delegatedListener));
+    }
+  }
+
+  const directListeners = new Map(); // node -> disposers
+  function bindDirect(node, name, listener) {
+    let disposers = directListeners.get(node);
+    if (!disposers) directListeners.set(node, disposers = []);
+    disposers.push(bind(node, name, listener));
+  }
+
+  function releaseDirect(node) {
+    const disposers = directListeners.get(node);
+    if (!disposers) return;
+    directListeners.delete(node);
+    for (const off of disposers) releaseListener(off);
+  }
+
+  // Shared root listener for delegated bubbling events. Walks from the event's
+  // target up to `root`, capturing all active handlers in the current view
+  // before running any of them (see `deliverAll`).
+  const delegatedListener = (domEvent) => {
+    if (painting) return;
+    if (domEvent[TAKEN] !== undefined) return;
+    const type = domEvent.type;
+    const way = [];
+    for (let up = domEvent.target; up != null && up !== root; up = dom.parentOf(up)) {
+      const d = up[EVENTS]?.get(type);
+      if (d === undefined || d === null) continue;
+      way.push({ node: up, d });
+      if (d.stopPropagation) break;
+    }
+    if (way.length === 0) return;
+    if (way[way.length - 1].d.stopPropagation) domEvent.stopPropagation?.();
+    domEvent[TAKEN] = way;
+    const fires = [];
+    for (const passed of way) {
+      const fire = prepare(domEvent, passed.node, passed.d);
+      if (fire) fires.push(fire);
+    }
+    if (fires.length === 0) return;
+    if (stepping) arrived.push(...fires);
+    else run(() => deliverAll(fires, domEvent));
   };
 
   function setHandler(node, name, desc) {
     const m = eventsFor(node);
     if (!m.has(name)) {
-      dom.on(node, name, domListener);
-      if (name === 'input' && desc.kind === 'value') dom.on(node, 'compositionend', compositionListener);
+      if (DELEGATED_EVENTS.has(name)) ensureDelegated(name);
+      else bindDirect(node, name, domListener);
+      if (name === 'input' && desc.kind === 'value') bindDirect(node, 'compositionend', compositionListener);
     }
     m.set(name, desc);
   }
@@ -1202,18 +1288,14 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     return { claimed: hadKids, nodes };
   }
 
-  // Disconnect visibility observers in a subtree that is about to be
-  // discarded (full rebuild or REPLACE), so they cannot fire or leak. When
-  // no observer is live anywhere, the walk is skipped entirely.
+  // Disconnect observers and direct bindings as their subtree leaves the
+  // view. A move keeps the node and its existing bindings.
   function cleanupSubtree(node) {
-    if (visCount === 0) return;
-    cleanupVisWalk(node);
-  }
-
-  function cleanupVisWalk(node) {
+    if (visCount === 0 && directListeners.size === 0) return;
+    releaseDirect(node);
     const v = nodeVis.get(node);
     if (v) { v.disconnect(); nodeVis.delete(node); visCount--; }
-    for (const c of dom.childrenOf(node)) cleanupVisWalk(c);
+    for (const c of dom.childrenOf(node)) cleanupSubtree(c);
   }
 
   // The node list after a paint that rewrote parts of it. Each edit replaces
@@ -1352,17 +1434,27 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
         // An option's new value may be the one its select names.
         if (dom.elementTag(refs[idx]) === 'option') optionsChanged(dom.parentOf(refs[idx]));
       } else if (op === OP_REFRESH_HANDLERS) {
-        // The element's attributes are unchanged except that its handlers
-        // were re-boxed by the render (they always are), so only the stored
+        // The element's attributes are unchanged except that one or more of
+        // its handlers were re-boxed by the render, so only the stored
         // handler ids move, with no attribute writes and no listener
-        // rebinding.
-        const m = eventsFor(refs[w[i++]]);
+        // rebinding. Head word 2 marks a visibility handler (disjoint from
+        // sref tags 0, 1, 3).
+        const node = refs[w[i++]];
+        let m = null;
         const n = w[i++];
         for (let k = 0; k < n; k++) {
-          i = sref(w, i);
-          const d = m.get(srefVal);
-          const id = w[i++];
-          if (d) d.id = id;
+          if (w[i] === 2) {
+            const v = nodeVis.get(node);
+            const id = w[i + 1];
+            if (v) v.id = id;
+            i += 2;
+          } else {
+            i = sref(w, i);
+            m ??= eventsFor(node);
+            const d = m.get(srefVal);
+            const id = w[i++];
+            if (d) d.id = id;
+          }
         }
       } else if (op === OP_REORDER) {
         const parentIdx = w[i++];
@@ -1385,7 +1477,9 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
           // inserts of the general path. Otherwise others' nodes sit among
           // them, and only the app's own are removed.
           if (nRemoved > 0 && dom.childCount(parent) === nRemoved) {
-            if (visCount > 0) for (let r = 0; r < nRemoved; r++) cleanupVisWalk(refs[w[removedAt + r]]);
+            if (visCount || directListeners.size) {
+              for (let r = 0; r < nRemoved; r++) cleanupSubtree(refs[w[removedAt + r]]);
+            }
             dom.clear(parent);
           } else {
             for (let r = 0; r < nRemoved; r++) {
@@ -1492,7 +1586,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // anything, because executing them (js_alloc, dispatch_*) may grow wasm
   // memory and detach the views. The kinds (see the effect queue in
   // host.rs): 1 a feature call, 2 a feature send, 3 a subscription's start,
-  // 4 its stop.
+  // 4 its stop, 5 a keyed feature call, 6 cancel by key.
   function parseEffects() {
     const n = exports.effects_len();
     if (n === 0) return [];
@@ -1503,6 +1597,17 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
       const kind = w[i++];
       if (kind === 4) {
         effects.push({ kind, id: w[i++] });
+      } else if (kind === 6) {
+        const key = str(w[i++], w[i++]);
+        effects.push({ kind, key });
+      } else if (kind === 5) {
+        const cb = w[i++];
+        const key = str(w[i++], w[i++]);
+        const sent = str(w[i++], w[i++]);
+        const effect = plainId(sent);
+        const argsPtr = w[i++], argsLen = w[i++];
+        const args = argsLen > 0 ? new Uint8Array(memory.buffer, argsPtr, argsLen).slice() : new Uint8Array();
+        effects.push(effect === null ? { kind, key, cb, id: cb, effect: sent, args, unmarked: true } : { kind, key, cb, id: cb, effect, args });
       } else if (kind >= 1 && kind <= 3) {
         const first = kind === 2 ? 0 : w[i++]; // the callback, or the subscription's slot
         const sent = str(w[i++], w[i++]);
@@ -1690,25 +1795,50 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     else startEffect(e);
   }
 
+  // Active keyed calls (Effect.with_key): key -> { cb, controller, done }.
+  const activeCalls = new Map();
+
+  function cancelKey(key) {
+    const entry = activeCalls.get(key);
+    if (!entry) return;
+    activeCalls.delete(key);
+    entry.done = true;
+    entry.controller.abort();
+    endCall(entry.cb);
+  }
+
   function startEffect(e) {
-    if (e.kind === 1) {
+    if (e.kind === 1 || e.kind === 5) {
       callFeature(e);
     } else if (e.kind === 2) {
       sendFeature(e);
     } else if (e.kind === 3) {
       listenFeature(e);
+    } else if (e.kind === 6) {
+      cancelKey(e.key);
     } else {
       subCleanups.get(e.id)?.();
       subCleanups.delete(e.id);
     }
   }
 
-  // An effect that answers (Effect.call): run it and reply with a status
-  // byte, 0 for done and 1 for failed, then the answer (see Wire) or the
-  // reason (see failureReason). An effect that answers NO_REPLY ends
+  // An effect that answers (Effect.call / Effect.with_key): run it and reply
+  // with a status byte, 0 for done and 1 for failed, then the answer (see Wire)
+  // or the reason (see failureReason). An effect that answers NO_REPLY ends
   // without an answer, and its callback is released.
   function callFeature(e) {
-    perform(e).then((reply) => {
+    const controller = new AbortController();
+    const entry = { cb: e.cb, controller, done: false };
+    const isKeyed = e.kind === 5;
+    if (isKeyed) {
+      cancelKey(e.key);
+      activeCalls.set(e.key, entry);
+    }
+    const callHost = { ...featureHost, signal: controller.signal };
+    perform(e, callHost).then((reply) => {
+      if (entry.done) return;
+      entry.done = true;
+      if (isKeyed && activeCalls.get(e.key) === entry) activeCalls.delete(e.key);
       if (reply === NO_REPLY) endCall(e.cb);
       else dispatchBytes(e.cb, reply, e);
     });
@@ -1716,8 +1846,8 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
 
   // Run an effect's JavaScript, for its reply as the platform reads it, or
   // NO_REPLY.
-  function perform(e) {
-    return new Promise((resolve) => resolve(runById(e))).then(
+  function perform(e, host = featureHost) {
+    return new Promise((resolve) => resolve(runById(e, host))).then(
       (answer) => (answer === NO_REPLY ? NO_REPLY : framed(0, answer)),
       (err) => {
         // The app is told as of any failure, and the console says what an
@@ -1743,12 +1873,12 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // Run the JavaScript an effect names. What it left of its arguments is
   // said once it is done, as its Roc and its JavaScript then disagree on
   // what is passed.
-  function runById(e) {
+  function runById(e, host = featureHost) {
     if (e.unmarked) throw unmarked(e.effect);
     const run = definedEffects.get(e.effect);
     if (run === undefined) throw missing(e.effect);
     const args = new WireReader(e.args);
-    const answer = run(args, featureHost);
+    const answer = run(args, host);
     Promise.resolve(answer).then(() => unread(e.effect, args), () => {});
     return answer;
   }
@@ -1809,6 +1939,9 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     file: (id) => files.get(id) ?? null,
     element: (selector) => dom.element?.(selector, root) ?? null,
     root: () => root,
+    // Ensure a bubbling event has its delegated listener registered on `root`
+    // before a feature attaches its own listener to `root` (e.g. onLinkClick).
+    delegate: (name) => { if (DELEGATED_EVENTS.has(name)) ensureDelegated(name); },
     addFile: (file) => {
       const id = fileIds.next++;
       files.set(id, file);
@@ -1825,6 +1958,16 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     },
     // Run fn when the app is unmounted, while it is still alive.
     onUnmount: (fn) => { unmountHooks.push(fn); },
+    // Aborted during unmount(), while features are cleaning up.
+    get unmountSignal() { return unmountController.signal; },
+    // Run fn with the file's id whenever a browser-held file is released.
+    onFileRelease: (fn) => { fileReleaseHooks.push(fn); },
+    // Drop a browser-held file and notify registered release listeners.
+    releaseFile: (id) => {
+      if (!files.delete(id)) return false;
+      for (const fn of fileReleaseHooks) fn(id);
+      return true;
+    },
     // What the feature keeps under `name` for this app, made on first use.
     own: (name, make) => {
       if (!owned.has(name)) owned.set(name, make());
@@ -1833,6 +1976,8 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   };
   const featurePorts = new Map(); // name -> listener (joy/port/listen)
   let unmountHooks = [];
+  let fileReleaseHooks = [];
+  let unmountController = new AbortController();
   let owned = new Map();
 
   // Modifier/repeat booleans packed for the host (mirrored in its
@@ -1952,13 +2097,17 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // async completion (fetches, timers), which `alive` turns into no-ops. The
   // DOM is left as-is (the embedder owns the root).
   function unmount() {
-    // Features clean up while the instance is still alive (a pending
-    // debounce releases its callback), then `alive` turns any other
-    // in-flight completion into a no-op.
+    // Abort in-flight feature work and let features clean up while the
+    // instance is still alive (a pending debounce releases its callback),
+    // then `alive` turns any other in-flight completion into a no-op.
+    unmountController.abort();
     for (const hook of unmountHooks.splice(0)) hook();
+    for (const key of [...activeCalls.keys()]) cancelKey(key);
+    if (visCount) cleanupSubtree(root);
     stop();
     outPorts.clear();
     files.clear();
+    fileReleaseHooks.length = 0;
     owned.clear();
   }
 
@@ -1970,6 +2119,11 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // trapped (a crash is a common reason to reload).
   function stop() {
     alive = false;
+    for (const id of compositionTimers) clearTimeout(id);
+    compositionTimers.clear();
+    for (const off of delegatedEvents.values()) releaseListener(off);
+    delegatedEvents.clear();
+    for (const node of directListeners.keys()) releaseDirect(node);
     for (const cleanup of subCleanups.values()) cleanup();
     subCleanups.clear();
     featurePorts.clear();
@@ -2011,7 +2165,7 @@ const MOUNT_OPTIONS = ['wasm', 'root', 'flags', 'dom', 'setup', 'hydrate'];
 // this file, so what is here can change without breaking a package.
 let customEffects = Promise.resolve();
 export function loadCustomEffects(load) {
-  customEffects = load().then((module) => module.default({ defineEffect, defineSubscription, WireWriter }));
+  customEffects = load().then((module) => module.default({ defineEffect, defineSubscription, WireWriter, NO_REPLY, effectError }));
   // A failure is said by the mount it stops.
   customEffects.catch(() => {});
 }
@@ -2064,6 +2218,11 @@ function failureReason(err) {
 // The answer an effect gives to end a call without answering it.
 export const NO_REPLY = Symbol('no reply');
 
+// A failed reply frame: status byte 1, then UTF-8 "<name>: <message>".
+export function effectError(name, message) {
+  return framed(1, textEncoder.encode(`${name}: ${message}`));
+}
+
 // A reply as the platform reads it: the status byte, then the answer.
 function framed(status, answer) {
   const body = bytesOf(answer);
@@ -2112,9 +2271,20 @@ export class WireReader {
   u8() { return this.view.getUint8(this.take(1, this.tagged(1))); }
   u16() { return this.view.getUint16(this.take(2, this.tagged(2)), true); }
   u32() { return this.view.getUint32(this.take(4, this.tagged(3)), true); }
-  // A JavaScript number, exact up to 2^53.
-  u64() { return Number(this.view.getBigUint64(this.take(8, this.tagged(4)), true)); }
-  i64() { return Number(this.view.getBigInt64(this.take(8, this.tagged(5)), true)); }
+  // Exact 64-bit integers as BigInt; u64()/i64() convert to Number when safe.
+  u64Big() { return this.view.getBigUint64(this.take(8, this.tagged(4)), true); }
+  i64Big() { return this.view.getBigInt64(this.take(8, this.tagged(5)), true); }
+  // A JavaScript number, exact up to 2^53 - 1; throws if outside safe range.
+  u64() {
+    const v = this.u64Big();
+    if (v > MAX_SAFE_BIGINT) throw new RangeError(`Wire: u64 value ${v} exceeds Number.MAX_SAFE_INTEGER; use u64Big()`);
+    return Number(v);
+  }
+  i64() {
+    const v = this.i64Big();
+    if (v < MIN_SAFE_BIGINT || v > MAX_SAFE_BIGINT) throw new RangeError(`Wire: i64 value ${v} is outside safe integer range; use i64Big()`);
+    return Number(v);
+  }
   f64() { return this.view.getFloat64(this.take(8, this.tagged(6)), true); }
   bool() { return this.view.getUint8(this.take(1, this.tagged(7))) !== 0; }
   // The bytes a length is in front of, for a value of kind `what`.
@@ -2139,6 +2309,12 @@ export class WireReader {
     return out;
   }
 }
+
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_U64_BIGINT = 0xffffffffffffffffn;
+const MIN_I64_BIGINT = -0x8000000000000000n;
+const MAX_I64_BIGINT = 0x7fffffffffffffffn;
 
 // The byte in front of each value, which says what it is. platform/Wire.roc
 // has the same ones.
@@ -2178,11 +2354,22 @@ export class WireWriter {
     if (!(whole >= 0 && whole <= most)) throw new RangeError(`Wire: ${what}(${n}) takes a number from 0 to ${most}`);
     return whole;
   }
+  // A safe integer Number or BigInt within [min, max].
+  bigint(n, min, max, what) {
+    let v;
+    if (typeof n === 'bigint') v = n;
+    else if (typeof n === 'number' && Number.isSafeInteger(n)) v = BigInt(n);
+    else throw new RangeError(`Wire: ${what}(${n}) takes a safe integer or BigInt`);
+    if (v < min || v > max) throw new RangeError(`Wire: ${what}(${n}) is out of range (${min} to ${max})`);
+    return v;
+  }
   u8(n) { return this.tagged(1, 1, (v) => v.setUint8(0, this.whole(n, 0xff, 'u8'))); }
   u16(n) { return this.tagged(2, 2, (v) => v.setUint16(0, this.whole(n, 0xffff, 'u16'), true)); }
   u32(n) { return this.tagged(3, 4, (v) => v.setUint32(0, this.whole(n, 0xffffffff, 'u32'), true)); }
-  u64(n) { return this.tagged(4, 8, (v) => v.setBigUint64(0, BigInt(Math.max(0, Math.trunc(n))), true)); }
-  i64(n) { return this.tagged(5, 8, (v) => v.setBigInt64(0, BigInt(Math.trunc(n)), true)); }
+  u64(n) { return this.tagged(4, 8, (v) => v.setBigUint64(0, this.bigint(n, 0n, MAX_U64_BIGINT, 'u64'), true)); }
+  i64(n) { return this.tagged(5, 8, (v) => v.setBigInt64(0, this.bigint(n, MIN_I64_BIGINT, MAX_I64_BIGINT, 'i64'), true)); }
+  ok() { return this.u8(0); }
+  err() { return this.u8(1); }
   f64(n) { return this.tagged(6, 8, (v) => v.setFloat64(0, n, true)); }
   bool(b) { return this.tagged(7, 1, (v) => v.setUint8(0, b ? 1 : 0)); }
   bytes(b) {
@@ -2221,7 +2408,9 @@ const textDecoder = new TextDecoder();
 //          one. Required because the Roc side has no default either: every
 //          `init : Str -> ...` receives something, so the page always says what.
 //   dom    the DOM adapter, browser by default. The Node harnesses pass a fake
-//          one to drive an app with no browser around.
+//          one to drive an app with no browser around. An adapter that
+//          wraps a listener must return a disposer from on(node, name, fn).
+//          Otherwise Joy removes fn from node with removeEventListener.
 //   setup  runs before the app starts, so outgoing-port handlers can be
 //          registered in time to receive sends from `init`.
 //   hydrate  claim the server-rendered children of `root` on the first paint
@@ -2268,10 +2457,16 @@ export async function mount(options) {
     });
     let rt = makeRuntime(instance.exports, dom, root, hydrate, others);
     const app = { instance, dispatch: rt.dispatch, dispatchValue: rt.dispatchValue, sendPort: rt.sendPort, onPort: rt.onPort, unmount: rt.unmount, perf: rt.perf, hydration: rt.hydration };
-    setup?.(app);
-    // hot:mount
-    rt.start(flags);
-    return app;
+    try {
+      setup?.(app);
+      // hot:mount
+      rt.start(flags);
+      return app;
+    } catch (err) {
+      // A rejected mount leaves its caller without a handle to unmount.
+      app.unmount();
+      throw err;
+    }
   } finally {
     others?.take(); // stops watching when the walk did not get to run
   }
@@ -2404,7 +2599,10 @@ export const browserDom = {
   fragment: () => document.createDocumentFragment(),
   append: (parent, child) => parent.appendChild(child),
   clear: (node) => { node.replaceChildren(); },
-  on: (node, event, fn) => node.addEventListener(event, fn),
+  on: (node, event, fn) => {
+    node.addEventListener(event, fn);
+    return () => node.removeEventListener(event, fn);
+  },
   setText: (node, s) => { node.nodeValue = s; },
   childrenOf: (node) => Array.from(node.childNodes),
   childCount: (node) => node.childNodes.length,

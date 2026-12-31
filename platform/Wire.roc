@@ -63,7 +63,7 @@
 ## - `List(U16)`: a `U32` count, then the values.
 Wire := [].{
 
-	## Why a read gave nothing. Both mean that the Roc and the JavaScript of an
+	## Why a read gave nothing. All mean that the Roc and the JavaScript of an
 	## effect disagree on what is passed.
 	##
 	## - `WireEnded`: the bytes ran out. The JavaScript wrote fewer values than
@@ -71,7 +71,9 @@ Wire := [].{
 	## - `WireMismatch`: the value there is of another kind than the one read.
 	##   `value` says which one, counting from 1, `wanted` what the Roc read and
 	##   `found` what was there.
-	Problem : [WireEnded, WireMismatch({ value : U64, wanted : Str, found : Str })]
+	## - `WireInvalidUtf8`: a string value contained invalid UTF-8 bytes.
+	## - `WireTrailingBytes`: `finish` found unread bytes left after reading.
+	Problem : [WireEnded, WireMismatch({ value : U64, wanted : Str, found : Str }), WireInvalidUtf8, WireTrailingBytes({ unread : U64 })]
 
 	## A problem in words, for you to read while you write the two sides.
 	##
@@ -83,6 +85,8 @@ Wire := [].{
 		match problem {
 			WireEnded => "The bytes ended before everything was read: the JavaScript wrote fewer values than the Roc reads."
 			WireMismatch({ value, wanted, found }) => "Value ${value.to_str()} is ${found}, where the Roc reads ${wanted}. The JavaScript and the Roc disagree on what is passed, or on its order."
+			WireInvalidUtf8 => "A string value contained invalid UTF-8 bytes."
+			WireTrailingBytes({ unread }) => "Finished reading with ${unread.to_str()} unread byte(s) remaining. The JavaScript and the Roc disagree on what is passed, or on its order."
 		}
 
 	## Writes values, one after another. Start with [Wire.writer], add each value
@@ -93,44 +97,68 @@ Wire := [].{
 	## ```
 	Writer :: List(U8).{
 		u8 : Wire.Writer, U8 -> Wire.Writer
-		u8 = |w, n| put(w, tag_u8, [n])
+		u8 = |Writer.(buf), n| Writer.(buf.append(tag_u8).append(n))
 
 		bool : Wire.Writer, Bool -> Wire.Writer
-		bool = |w, b| put(w, tag_bool, [if (b) 1 else 0])
+		bool = |Writer.(buf), b| Writer.(buf.append(tag_bool).append(if (b) 1 else 0))
 
 		u16 : Wire.Writer, U16 -> Wire.Writer
-		u16 = |w, n| put(w, tag_u16, le(n.to_u64(), 2))
+		u16 = |w, n| put_le(w, tag_u16, n.to_u64(), 2)
 
 		u32 : Wire.Writer, U32 -> Wire.Writer
-		u32 = |w, n| put(w, tag_u32, le(n.to_u64(), 4))
+		u32 = |w, n| put_le(w, tag_u32, n.to_u64(), 4)
 
 		u64 : Wire.Writer, U64 -> Wire.Writer
-		u64 = |w, n| put(w, tag_u64, le(n, 8))
+		u64 = |w, n| put_le(w, tag_u64, n, 8)
 
 		i64 : Wire.Writer, I64 -> Wire.Writer
-		i64 = |w, n| put(w, tag_i64, le(n.to_u64_wrap(), 8))
+		i64 = |w, n| put_le(w, tag_i64, n.to_u64_wrap(), 8)
 
 		f64 : Wire.Writer, F64 -> Wire.Writer
-		f64 = |w, n| put(w, tag_f64, le(F64.to_bits(n), 8))
+		f64 = |w, n| put_le(w, tag_f64, F64.to_bits(n), 8)
 
 		bytes : Wire.Writer, List(U8) -> Wire.Writer
-		bytes = |w, b| put(w, tag_bytes, le(b.len(), 4).concat(b))
+		bytes = |w, b| put_bytes(w, tag_bytes, b)
 
 		str : Wire.Writer, Str -> Wire.Writer
-		str = |w, s| {
-			b = s.to_utf8()
-			put(w, tag_str, le(b.len(), 4).concat(b))
-		}
+		str = |w, s| put_bytes(w, tag_str, s.to_utf8())
 
 		u16s : Wire.Writer, List(U16) -> Wire.Writer
-		u16s = |w, list| put(w, tag_u16s, le(list.len(), 4).concat(list.map(|n| le(n.to_u64(), 2)).join()))
+		u16s = |Writer.(buf), items| {
+			var $out = append_le(buf.reserve(1 + 4 + items.len() * 2).append(tag_u16s), items.len(), 4)
+			for n in items {
+				v = n.to_u64()
+				$out = $out.append(v.to_u8_wrap()).append(v.shr_zf_wrap(8).to_u8_wrap())
+			}
+			Writer.($out)
+		}
+
+		## Write an optional value: tag `0` for `None`, or tag `1` followed by the encoded value.
+		option : Wire.Writer, [Some(a), None], (Wire.Writer, a -> Wire.Writer) -> Wire.Writer
+		option = |w, opt, encode|
+			match opt {
+				None => w.u8(0)
+				Some(val) => encode(w.u8(1), val)
+			}
+
+		## Write a list: its `U32` length, followed by each item encoded with `encode`.
+		list : Wire.Writer, List(a), (Wire.Writer, a -> Wire.Writer) -> Wire.Writer
+		list = |w, items, encode| items.fold(w.u32(items.len().to_u32_wrap()), encode)
+
+		## Write a `Try` result: tag `0` for `Ok`, tag `1` for `Err`, followed by the encoded payload.
+		result : Wire.Writer, Try(a, e), (Wire.Writer, a -> Wire.Writer), (Wire.Writer, e -> Wire.Writer) -> Wire.Writer
+		result = |w, res, encode_ok, encode_err|
+			match res {
+				Ok(val) => encode_ok(w.u8(0), val)
+				Err(err) => encode_err(w.u8(1), err)
+			}
 
 		## The bytes written, to hand to [Effect.call], [Effect.send] or [Sub.listen].
 		done : Wire.Writer -> List(U8)
 		done = |w| w.to_list()
 
 		to_list : Wire.Writer -> List(U8)
-		to_list = |Writer.(list)| list
+		to_list = |Writer.(raw)| raw
 	}
 
 	## Reads values, one after another, in the order they were written. Start
@@ -190,11 +218,74 @@ Wire := [].{
 			Ok((Str.from_utf8_lossy(b), next))
 		}
 
+		## Like [Reader.str], but rejects invalid UTF-8 with `WireInvalidUtf8` instead of replacing it.
+		str_strict : Wire.Reader -> Try((Str, Wire.Reader), Wire.Problem)
+		str_strict = |r| {
+			(b, next) = sized(tagged(r, tag_str)?)?
+			match Str.from_utf8(b) {
+				Ok(s) => Ok((s, next))
+				Err(_) => Err(WireInvalidUtf8)
+			}
+		}
+
 		u16s : Wire.Reader -> Try((List(U16), Wire.Reader), Wire.Problem)
 		u16s = |r| {
 			(count, after_count) = number(tagged(r, tag_u16s)?, 4)?
-			read_u16s(after_count, count, List.with_capacity(count))
+			read_u16s(after_count, count)
 		}
+
+		## Read an optional value written with [Writer.option]: tag `0` for `None`, tag `1` for `Some`.
+		option : Wire.Reader, (Wire.Reader -> Try((a, Wire.Reader), Wire.Problem)) -> Try(([Some(a), None], Wire.Reader), Wire.Problem)
+		option = |r, decode| {
+			(tag, r1) = r.u8()?
+			Reader.({ bytes: _, at: _, read }) = r1
+			match tag {
+				0 => Ok((None, r1))
+				1 => {
+					(val, r2) = decode(r1)?
+					Ok((Some(val), r2))
+				}
+				_ => Err(WireMismatch({ value: read, wanted: "an option tag (0 or 1)", found: "u8(${tag.to_str()})" }))
+			}
+		}
+
+		## Read a list written with [Writer.list]: a `U32` length, then each item decoded with `decode`.
+		list : Wire.Reader, (Wire.Reader -> Try((a, Wire.Reader), Wire.Problem)) -> Try((List(a), Wire.Reader), Wire.Problem)
+		list = |r, decode| {
+			(count, after_count) = r.u32()?
+			Reader.({ bytes: all, at, read: _ }) = after_count
+			remaining_bytes = if all.len() > at { all.len() - at } else { 0 }
+			n = count.to_u64()
+			cap = if n <= remaining_bytes { n } else { 0 }
+			read_list(after_count, n, decode, List.with_capacity(cap))
+		}
+
+		## Read a `Try` result written with [Writer.result]: tag `0` for `Ok`, tag `1` for `Err`.
+		result : Wire.Reader, (Wire.Reader -> Try((a, Wire.Reader), Wire.Problem)), (Wire.Reader -> Try((e, Wire.Reader), Wire.Problem)) -> Try((Try(a, e), Wire.Reader), Wire.Problem)
+		result = |r, decode_ok, decode_err| {
+			(tag, r1) = r.u8()?
+			Reader.({ bytes: _, at: _, read }) = r1
+			match tag {
+				0 => {
+					(val, r2) = decode_ok(r1)?
+					Ok((Ok(val), r2))
+				}
+				1 => {
+					(err, r2) = decode_err(r1)?
+					Ok((Err(err), r2))
+				}
+				_ => Err(WireMismatch({ value: read, wanted: "a result tag (0 or 1)", found: "u8(${tag.to_str()})" }))
+			}
+		}
+
+		## Assert that every byte has been read, or return `WireTrailingBytes`.
+		finish : Wire.Reader -> Try({}, Wire.Problem)
+		finish = |Reader.({ bytes: all, at, read: _ })|
+			if at >= all.len() {
+				Ok({})
+			} else {
+				Err(WireTrailingBytes({ unread: all.len() - at }))
+			}
 
 		## What is left unread, as raw bytes. This is for bytes that were not written
 		## through a writer, which have no marks to read them by.
@@ -249,13 +340,29 @@ kind = |tag|
 		_ => "no value a writer wrote"
 	}
 
-## A value's tag and bytes at the end of what is written.
-put : Wire.Writer, U8, List(U8) -> Wire.Writer
-put = |Writer.(list), tag, bytes| Writer.(list.append(tag).concat(bytes))
+## Append `n` little-endian bytes of `value` to `list`.
+append_le : List(U8), U64, U64 -> List(U8)
+append_le = |list, value, n| {
+	var $out = list
+	var $i = 0
+	while $i < n {
+		$out = $out.append(value.shr_zf_wrap(($i * 8).to_u8_wrap()).to_u8_wrap())
+		$i = $i + 1
+	}
+	$out
+}
 
-## `n` little-endian bytes of `value`.
-le : U64, U64 -> List(U8)
-le = |value, n| List.repeat({}, n).map_with_index(|_, i| value.shr_zf_wrap((i * 8).to_u8_wrap()).to_u8_wrap())
+## A value's tag and `n` little-endian bytes at the end of what is written.
+put_le : Wire.Writer, U8, U64, U64 -> Wire.Writer
+put_le = |Writer.(list), tag, value, n|
+	Writer.(append_le(list.append(tag), value, n))
+
+## A value's tag, `U32` length, and raw bytes at the end of what is written.
+put_bytes : Wire.Writer, U8, List(U8) -> Wire.Writer
+put_bytes = |Writer.(list), tag, b| {
+	base = if list.is_empty() { list.reserve(1 + 4 + b.len()) } else { list }
+	Writer.(append_le(base.append(tag), b.len(), 4).concat(b))
+}
 
 ## Past the tag of the next value, which has to be `wanted`.
 tagged : Wire.Reader, U8 -> Try(Wire.Reader, Wire.Problem)
@@ -277,8 +384,14 @@ number = |Reader.({ bytes, at, read }), n|
 	if at + n > bytes.len() {
 		Err(WireEnded)
 	} else {
-		value = bytes.sublist({ start: at, len: n }).map_with_index(|b, i| b.to_u64().shl_wrap((i * 8).to_u8_wrap())).fold(0, |acc, part| acc.bitwise_or(part))
-		Ok((value, Reader.({ bytes, at: at + n, read })))
+		var $value = 0.U64
+		var $i = 0
+		while $i < n {
+			b = bytes.get(at + $i) ?? 0
+			$value = $value.bitwise_or(b.to_u64().shl_wrap(($i * 8).to_u8_wrap()))
+			$i = $i + 1
+		}
+		Ok(($value, Reader.({ bytes, at: at + n, read })))
 	}
 
 ## The bytes at the reader's position that a `U32` length is in front of.
@@ -292,13 +405,32 @@ sized = |r| {
 	}
 }
 
-read_u16s : Wire.Reader, U64, List(U16) -> Try((List(U16), Wire.Reader), Wire.Problem)
-read_u16s = |r, left, acc|
+read_u16s : Wire.Reader, U64 -> Try((List(U16), Wire.Reader), Wire.Problem)
+read_u16s = |Reader.({ bytes, at, read }), count| {
+	need = count * 2
+	if at + need > bytes.len() {
+		Err(WireEnded)
+	} else {
+		var $out = List.with_capacity(count)
+		var $i = 0
+		while $i < count {
+			pos = at + $i * 2
+			lo = (bytes.get(pos) ?? 0).to_u64()
+			hi = (bytes.get(pos + 1) ?? 0).to_u64()
+			$out = $out.append(lo.bitwise_or(hi.shl_wrap(8)).to_u16_wrap())
+			$i = $i + 1
+		}
+		Ok(($out, Reader.({ bytes, at: at + need, read })))
+	}
+}
+
+read_list : Wire.Reader, U64, (Wire.Reader -> Try((a, Wire.Reader), Wire.Problem)), List(a) -> Try((List(a), Wire.Reader), Wire.Problem)
+read_list = |r, left, decode, acc|
 	if left == 0 {
 		Ok((acc, r))
 	} else {
-		(n, next) = number(r, 2)?
-		read_u16s(next, left - 1, acc.append(n.to_u16_wrap()))
+		(item, next) = decode(r)?
+		read_list(next, left - 1, decode, acc.append(item))
 	}
 
 # A tag, then the value.
@@ -340,3 +472,59 @@ expect Wire.reader(Wire.writer({}).u8(1).done().concat([104, 105])).u8().map_ok(
 expect Wire.reader([6, 82, 73, 157, 128, 38, 170, 77, 64]).f64().map_ok(|(n, _)| n.to_str()) == Ok("59.3293")
 expect Wire.writer({}).f64(59.3293).done() == [6, 82, 73, 157, 128, 38, 170, 77, 64]
 expect Wire.reader(Wire.writer({}).f64(-0.5).done()).f64().map_ok(|(n, _)| n.to_str()) == Ok("-0.5")
+
+# Strict UTF-8 decoding rejects invalid byte sequences; finish rejects trailing bytes.
+expect Wire.reader(Wire.writer({}).str("hej").done()).str_strict().map_ok(|(s, _)| s) == Ok("hej")
+expect Wire.reader([9, 2, 0, 0, 0, 0xff, 0xfe]).str_strict().map_ok(|(s, _)| s) == Err(WireInvalidUtf8)
+expect Wire.reader(Wire.writer({}).u8(7).done()).u8().map_ok(|(_, rest)| rest.finish()) == Ok(Ok({}))
+expect Wire.reader(Wire.writer({}).u8(7).u8(9).done()).u8().map_ok(|(_, rest)| rest.finish()) == Ok(Err(WireTrailingBytes({ unread: 2 })))
+expect Wire.explain(WireInvalidUtf8) == "A string value contained invalid UTF-8 bytes."
+expect Wire.explain(WireTrailingBytes({ unread: 3 })) == "Finished reading with 3 unread byte(s) remaining. The JavaScript and the Roc disagree on what is passed, or on its order."
+
+# Combinators: option, list, result.
+expect {
+	bytes = Wire.writer({}).option(None, |w, s| w.str(s)).done()
+	match Wire.reader(bytes).option(|r| r.str()) {
+		Ok((None, rest)) => rest.finish() == Ok({})
+		_ => Bool.False
+	}
+}
+expect {
+	bytes = Wire.writer({}).option(Some("ok"), |w, s| w.str(s)).done()
+	match Wire.reader(bytes).option(|r| r.str()) {
+		Ok((Some(s), rest)) => s == "ok" and rest.finish() == Ok({})
+		_ => Bool.False
+	}
+}
+expect Wire.reader(Wire.writer({}).u8(2).done()).option(|r| r.str()).map_ok(|(v, _)| v) == Err(WireMismatch({ value: 1, wanted: "an option tag (0 or 1)", found: "u8(2)" }))
+
+expect {
+	bytes = Wire.writer({}).list(["a", "bc"], |w, s| w.str(s)).done()
+	match Wire.reader(bytes).list(|r| r.str_strict()) {
+		Ok((items, rest)) => items == ["a", "bc"] and rest.finish() == Ok({})
+		_ => Bool.False
+	}
+}
+expect {
+	bytes = Wire.writer({}).list([], |w, n| w.u32(n)).done()
+	match Wire.reader(bytes).list(|r| r.u32()) {
+		Ok((items, rest)) => items == [] and rest.finish() == Ok({})
+		_ => Bool.False
+	}
+}
+
+expect {
+	bytes = Wire.writer({}).result(Ok(42), |w, n| w.u32(n), |w, s| w.str(s)).done()
+	match Wire.reader(bytes).result(|r| r.u32(), |r| r.str_strict()) {
+		Ok((Ok(42), rest)) => rest.finish() == Ok({})
+		_ => Bool.False
+	}
+}
+expect {
+	bytes = Wire.writer({}).result(Err("boom"), |w, n| w.u32(n), |w, s| w.str(s)).done()
+	match Wire.reader(bytes).result(|r| r.u32(), |r| r.str_strict()) {
+		Ok((Err("boom"), rest)) => rest.finish() == Ok({})
+		_ => Bool.False
+	}
+}
+expect Wire.reader(Wire.writer({}).u8(9).done()).result(|r| r.u32(), |r| r.str()).map_ok(|(v, _)| v) == Err(WireMismatch({ value: 1, wanted: "a result tag (0 or 1)", found: "u8(9)" }))

@@ -2,7 +2,7 @@
 # that asked: the answer's update drops and adds subscriptions while the
 # update that asked is still starting and stopping its own.
 app [Model, Msg, init, subscriptions, update, view] {
-	html: "https://github.com/niclas-ahden/joy-html/releases/download/0.18.0/6XAQypURmG12GNMHHZmjcXVGtctYy52mmPZoaUMWejRK.tar.zst",
+	html: "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst",
 	pf: platform "../../platform/main.roc",
 }
 

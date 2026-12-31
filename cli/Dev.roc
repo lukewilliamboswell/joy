@@ -208,7 +208,12 @@ Dev :: [].{
 				Some(port) if serve_files => [("PORT", port.to_str())]
 				_ => []
 			}
-		proxies = options.proxy.concat(setting_words!("JOY_PROXY")).map_try!(parse_proxy!)?.concat(behind)
+		proxies =
+			options.proxy
+				.concat(setting_words!("JOY_PROXY"))
+				.map_try!(parse_proxy!)?
+				.concat(behind)
+				.sort_with(|(a, _), (b, _)| longer_first(a, b))
 		mounts = start_mounts!(
 			options.mount.concat(setting_words!("JOY_MOUNT")).map_try!(|given| parse_mount!("--mount", given))?.map(|(prefix, dir)| { prefix, dir, download: False }),
 			options.mount_download.concat(setting_words!("JOY_MOUNT_DOWNLOAD")).map_try!(|given| parse_mount!("--mount-download", given))?.map(|(prefix, dir)| { prefix, dir, download: True }),
@@ -558,14 +563,19 @@ step_builds! = |state| {
 				}
 			}
 			Failed => {
-				failed = $state.failed.drop_if(|broken| broken.name == result.job.name).append({ name: result.job.name, log: result.log })
-				$state = { ..$state, failed }
 				if $state.names.contains(result.job.name) {
 					write_status!(did_not_build)?
 				}
-				greet!($state.events, $state.session, $state.build, failed)
-				_ = $state.events.publish!(report(result.job.name, result.log))
-				{}
+				# A client save retries every broken bundle. A repeat of the same
+				# diagnostic must not displace a newer report on open or new pages.
+				problem = { name: result.job.name, log: result.log }
+				if !$state.failed.contains(problem) {
+					failed = $state.failed.drop_if(|broken| broken.name == problem.name).append(problem)
+					$state = { ..$state, failed }
+					greet!($state.events, $state.session, $state.build, failed)
+					_ = $state.events.publish!(report(problem.name, problem.log))
+					{}
+				}
 			}
 		}
 	}
@@ -915,7 +925,7 @@ route! = |events, site, request| {
 			Err(_) => {}
 		}
 	}
-	match site.proxies.keep_if(|(prefix, _)| under(path, prefix)).sort_with(|(a, _), (b, _)| longer_first(a, b)).first() {
+	match site.proxies.find_first(|(prefix, _)| under(path, prefix)) {
 		Ok((_, target)) => forward!(site, target, request)
 		Err(_) =>
 		# A path without an extension is a page, so an app that changes the

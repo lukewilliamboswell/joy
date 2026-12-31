@@ -19,7 +19,7 @@
 ## - [Effect.map] and [Effect.map_all], for an app split into pages or parts.
 ## - [Effect.call], [Effect.send] and [Effect.reply], for a custom effect: a
 ##   browser feature Joy lacks, with JavaScript of your own.
-## - [Effect.identity], for tests.
+## - [Effect.identity], [Effect.describe] and [Effect.deliver], for tests.
 ##
 ## ## Why an effect is a value
 ##
@@ -34,6 +34,14 @@ Effect(msg) := [
 	## marks it, its arguments (see Wire), on_reply. The reply is a status byte, 0 for done
 	## and 1 for failed, then the answer (see Wire) or the reason as UTF-8.
 	Call(Str, List(U8), Box((List(U8) -> Box(msg)))),
+
+	## Like `Call`, with a cancellation key. Starting another call with the
+	## same key (or emitting `Cancel(key)`) aborts the in-flight call and
+	## discards its reply.
+	CallKeyed(Str, Str, List(U8), Box((List(U8) -> Box(msg)))),
+
+	## Cancel any in-flight `CallKeyed` effect with the given key.
+	Cancel(Str),
 
 	## message drained to the browser console (see `Console.log`)
 	ConsoleLog(Str),
@@ -69,6 +77,19 @@ Effect(msg) := [
 						},
 					),
 				)
+			CallKeyed(k, id, args, cb) =>
+				CallKeyed(
+					k,
+					id,
+					args,
+					Box.box(
+						|answer_bytes| {
+							inner = Box.unbox(cb)
+							Box.box(f(Box.unbox(inner(answer_bytes))))
+						},
+					),
+				)
+			Cancel(k) => Cancel(k)
 			ConsoleLog(message) => ConsoleLog(message)
 			Send(id, args) => Send(id, args)
 		}
@@ -130,8 +151,83 @@ Effect(msg) := [
 	identity = |effect|
 		match effect {
 			Call(marked, args, _) => { id: plain(marked), args }
+			CallKeyed(_, marked, args, _) => { id: plain(marked), args }
+			Cancel(_) => { id: "", args: [] }
 			Send(marked, args) => { id: plain(marked), args }
 			ConsoleLog(message) => { id: "", args: message.to_utf8() }
+		}
+
+	## Attach or replace a cancellation key on a `Call` or `CallKeyed` effect.
+	## When another effect with the same key starts, or `Effect.cancel` is
+	## returned with the same key, the in-flight call is aborted and its stale
+	## reply is discarded. Passing an empty key or calling this on `Send`,
+	## `ConsoleLog`, or `Cancel` is a no-op.
+	with_key : Effect(msg), Str -> Effect(msg)
+	with_key = |effect, k|
+		if k.is_empty() {
+			effect
+		} else {
+			match effect {
+				Call(marked, args, cb) => CallKeyed(k, marked, args, cb)
+				CallKeyed(_, marked, args, cb) => CallKeyed(k, marked, args, cb)
+				Cancel(_) => effect
+				ConsoleLog(_) => effect
+				Send(_, _) => effect
+			}
+		}
+
+	## Cancel an in-flight keyed effect by key. A no-op if no call with that
+	## key is active.
+	cancel : Str -> Effect(msg)
+	cancel = |k| Cancel(k)
+
+	## The cancellation key attached to an effect, if any.
+	key : Effect(msg) -> Try(Str, [Unkeyed])
+	key = |effect|
+		match effect {
+			CallKeyed(k, _, _, _) => Ok(k)
+			_ => Err(Unkeyed)
+		}
+
+	## For tests. Hand a `Call` or `CallKeyed` effect its reply bytes, the way
+	## Joy does, and get the message it makes. Returns `Err(NotACall)` for
+	## `Send`, `ConsoleLog`, or `Cancel` effects.
+	##
+	## ```roc
+	## expect {
+	##     effect = Effect.call("my_app/echo", [], |reply| reply.len())
+	##     effect.deliver([0, 1, 2]) == Ok(3)
+	## }
+	## ```
+	deliver : Effect(msg), List(U8) -> Try(msg, [NotACall])
+	deliver = |effect, reply_bytes|
+		match effect {
+			Call(_, _, cb) | CallKeyed(_, _, _, cb) => {
+				inner = Box.unbox(cb)
+				Ok(Box.unbox(inner(reply_bytes)))
+			}
+			_ => Err(NotACall)
+		}
+
+	## For tests. Inspect what kind of effect this is, without exposing Joy's
+	## internal marker or boxed callback.
+	##
+	## ```roc
+	## expect {
+	##     match Effect.send("my_app/vibrate", [1]).describe() {
+	##         Send({ id, args }) => id == "my_app/vibrate" and args == [1]
+	##         _ => Bool.False
+	##     }
+	## }
+	## ```
+	describe : Effect(msg) -> [Call({ id : Str, args : List(U8) }), Send({ id : Str, args : List(U8) }), Log(Str), Cancel(Str)]
+	describe = |effect|
+		match effect {
+			Call(marked, args, _) => Call({ id: plain(marked), args })
+			CallKeyed(_, marked, args, _) => Call({ id: plain(marked), args })
+			Send(marked, args) => Send({ id: plain(marked), args })
+			ConsoleLog(message) => Log(message)
+			Cancel(k) => Cancel(k)
 		}
 
 	## For a custom effect. Run your own JavaScript by its name, and get its
@@ -271,4 +367,93 @@ expect {
 	none : List(Effect(U64))
 	none = []
 	Effect.map_all(none, |n| n + 1).len() == 0
+}
+
+# `with_key` attaches/replaces a key on Call/CallKeyed and is a no-op on empty
+# keys and non-call effects.
+expect Effect.call("my_app/fetch", [1], |_| 0).key() == Err(Unkeyed)
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("k1").key() == Ok("k1")
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("k1").with_key("k2").key() == Ok("k2")
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("").key() == Err(Unkeyed)
+expect Effect.call("my_app/fetch", [1], |_| 0).with_key("k1").with_key("").key() == Ok("k1")
+expect Effect.send("my_app/ping", [2]).with_key("k1").key() == Err(Unkeyed)
+expect Effect.cancel("k1").with_key("k2").key() == Err(Unkeyed)
+expect {
+	logged : Effect(Str)
+	logged = ConsoleLog("hi")
+	logged.with_key("k1").key() == Err(Unkeyed)
+}
+
+# `identity` preserves the underlying id/args for keyed calls and returns empty
+# for Cancel.
+expect Effect.call("my_app/fetch", [3, 4], |_| 0).with_key("k1").identity() == { id: "my_app/fetch", args: [3, 4] }
+expect Effect.cancel("k1").identity() == { id: "", args: [] }
+
+# `map` preserves the key on CallKeyed and passes Cancel through.
+expect {
+	match Effect.call("my_app/fetch", [9], |reply| reply.len()).with_key("search").map(|n| n + 10) {
+		CallKeyed(k, marked, args, cb) =>
+			k == "search" and plain(marked) == "my_app/fetch" and args == [9] and Box.unbox(Box.unbox(cb)([0, 1, 2])) == 13
+		_ => Bool.False
+	}
+}
+expect {
+	match Effect.cancel("search").map(|n| n + 1) {
+		Cancel(k) => k == "search"
+		_ => Bool.False
+	}
+}
+
+expect {
+	effect = Effect.call("my_app/echo", [4, 5], |reply| reply.len())
+	effect.deliver([0, 9, 8, 7]) == Ok(4)
+}
+
+expect {
+	effect = Effect.call("my_app/echo", [4, 5], |reply| reply.len()).with_key("req")
+	effect.deliver([0, 9, 8, 7]) == Ok(4)
+}
+
+expect {
+	effect : Effect(Str)
+	effect = Effect.send("my_app/vibrate", [1])
+	effect.deliver([0]) == Err(NotACall)
+}
+
+expect {
+	effect : Effect(Str)
+	effect = ConsoleLog("hello")
+	effect.deliver([0]) == Err(NotACall)
+}
+
+expect {
+	match Effect.call("my_app/echo", [4, 5], |reply| reply.len()).describe() {
+		Call({ id, args }) => id == "my_app/echo" and args == [4, 5]
+		_ => Bool.False
+	}
+}
+
+expect {
+	effect : Effect(Str)
+	effect = Effect.send("my_app/vibrate", [1, 2])
+	match effect.describe() {
+		Send({ id, args }) => id == "my_app/vibrate" and args == [1, 2]
+		_ => Bool.False
+	}
+}
+
+expect {
+	effect : Effect(Str)
+	effect = ConsoleLog("booted")
+	match effect.describe() {
+		Log(message) => message == "booted"
+		_ => Bool.False
+	}
+}
+
+expect {
+	match Effect.cancel("search").describe() {
+		Cancel(k) => k == "search"
+		_ => Bool.False
+	}
 }

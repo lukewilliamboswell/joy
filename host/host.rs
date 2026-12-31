@@ -330,6 +330,83 @@ unsafe fn release_large(span: usize) {
     }
 }
 
+/// Allocate a span and record its requested byte end offset in header+12,
+/// without touching allocation counters (so `roc_realloc`'s move path does
+/// not double-count `allocs`/`deallocs`).
+#[inline]
+unsafe fn alloc_span(length: usize, alignment: usize) -> *mut u8 {
+    let header = header_size(alignment);
+    let total = align_up(header + length, 16);
+    let span = take_span(total);
+    if span == 0 {
+        return core::ptr::null_mut();
+    }
+    // The header's spare word records where the REQUESTED bytes end, so
+    // `lazy_same` can compare thunk captures without touching class slack,
+    // and `roc_dealloc`/`roc_realloc` can track exact requested bytes.
+    // Updated on in-place `roc_realloc` too.
+    *((span + 12) as *mut usize) = header + length;
+    (span + header) as *mut u8
+}
+
+#[inline]
+unsafe fn span_req(span: usize, header: usize) -> usize {
+    (*((span + 12) as *const usize)).saturating_sub(header)
+}
+
+// Always-on allocation counters (single-threaded wasm, zero imports).
+// `ALLOC_REQUESTED_BYTES` adds `length` on every `roc_alloc` and
+// `new_length.saturating_sub(old_req)` on every `roc_realloc` growth
+// (in-place or moved) so reallocating a buffer counts only the extra bytes
+// requested, and `LIVE_BYTES` stays exact across growth, shrink, and free.
+static mut ALLOC_COUNT: u64 = 0; // 0: cumulative roc_alloc calls (excludes realloc moves)
+static mut DEALLOC_COUNT: u64 = 0; // 1: cumulative roc_dealloc calls matching a sealed span
+static mut REALLOC_COUNT: u64 = 0; // 2: cumulative roc_realloc calls (in-place and moved)
+static mut ALLOC_REQUESTED_BYTES: u64 = 0; // 3: cumulative requested bytes
+static mut LIVE_ALLOCS: u64 = 0; // 4: current live allocations gauge
+static mut LIVE_BYTES: u64 = 0; // 5: current live requested bytes gauge
+static mut PEAK_LIVE_BYTES: u64 = 0; // 6: max live_bytes seen
+static mut REALLOC_MOVED_COUNT: u64 = 0; // 7: reallocs that allocated + copied + freed
+static mut JS_ALLOC_COUNT: u64 = 0; // 8: cumulative js_alloc calls
+
+#[inline]
+unsafe fn record_live_bytes(bytes: u64) {
+    LIVE_BYTES = bytes;
+    if bytes > PEAK_LIVE_BYTES {
+        PEAK_LIVE_BYTES = bytes;
+    }
+}
+
+/// Always-on allocation counters:
+///   0: allocs          (cumulative `roc_alloc` calls; excludes realloc moves)
+///   1: deallocs        (cumulative `roc_dealloc` calls matching a sealed span)
+///   2: reallocs        (cumulative `roc_realloc` calls)
+///   3: requested_bytes (`length` on `roc_alloc`, `new_length.saturating_sub(old_req)` on `roc_realloc`)
+///   4: live_allocs     (current live allocations gauge)
+///   5: live_bytes      (current live requested bytes gauge)
+///   6: peak_live_bytes (max `live_bytes` seen)
+///   7: reallocs_moved  (reallocs that allocated + copied + freed)
+///   8: js_allocs       (cumulative `js_alloc` calls)
+/// Any other kind returns 0.
+#[no_mangle]
+pub extern "C" fn alloc_stat(kind: u32) -> u64 {
+    // Explicit constant match arms so no bounds check (and no panic import) is emitted.
+    unsafe {
+        match kind {
+            0 => ALLOC_COUNT,
+            1 => DEALLOC_COUNT,
+            2 => REALLOC_COUNT,
+            3 => ALLOC_REQUESTED_BYTES,
+            4 => LIVE_ALLOCS,
+            5 => LIVE_BYTES,
+            6 => PEAK_LIVE_BYTES,
+            7 => REALLOC_MOVED_COUNT,
+            8 => JS_ALLOC_COUNT,
+            _ => 0,
+        }
+    }
+}
+
 /// Allocate `length` bytes aligned to `alignment` (up to 16). The returned
 /// pointer sits `max(alignment, 4)` bytes into a 16-aligned span whose first
 /// word records the span's capacity, which is how `roc_dealloc` recovers the
@@ -337,18 +414,16 @@ unsafe fn release_large(span: usize) {
 #[no_mangle]
 pub extern "C" fn roc_alloc(length: usize, alignment: usize) -> *mut u8 {
     unsafe {
-        let header = header_size(alignment);
-        let total = align_up(header + length, 16);
-        let span = take_span(total);
-        if span == 0 {
-            return core::ptr::null_mut();
+        let ptr = alloc_span(length, alignment);
+        if ptr.is_null() {
+            return ptr;
         }
-        // The header's spare word records where the REQUESTED bytes end, so
-        // `lazy_same` can compare thunk captures without touching class
-        // slack. Only meaningful until the span is reallocated in place
-        // (which callable allocations never are).
-        *((span + 12) as *mut usize) = header + length;
-        (span + header) as *mut u8
+        let len = length as u64;
+        ALLOC_COUNT += 1;
+        ALLOC_REQUESTED_BYTES += len;
+        LIVE_ALLOCS += 1;
+        record_live_bytes(LIVE_BYTES + len);
+        ptr
     }
 }
 
@@ -369,7 +444,11 @@ pub extern "C" fn roc_dealloc(ptr: *mut u8, _alignment: usize) {
     unsafe {
         let span = span_of(ptr as usize);
         if span != 0 {
+            let old_req = span_req(span, header_size(_alignment)) as u64;
             release_span(span);
+            DEALLOC_COUNT += 1;
+            LIVE_ALLOCS = LIVE_ALLOCS.saturating_sub(1);
+            LIVE_BYTES = LIVE_BYTES.saturating_sub(old_req);
         } else {
             // No sealed span found: freeing would corrupt, leaking is safe.
             DEALLOC_MISS += 1;
@@ -390,12 +469,23 @@ pub extern "C" fn roc_realloc(ptr: *mut u8, new_length: usize, alignment: usize)
             // here would silently lose them. Trap instead.
             core::arch::wasm32::unreachable();
         }
+        let header = ptr as usize - span;
+        let old_req = span_req(span, header);
         let capacity = *(span as *const usize);
         let usable = span + capacity - ptr as usize;
         if new_length <= usable {
+            *((span + 12) as *mut usize) = header + new_length;
+            REALLOC_COUNT += 1;
+            if new_length >= old_req {
+                let delta = (new_length - old_req) as u64;
+                ALLOC_REQUESTED_BYTES += delta;
+                record_live_bytes(LIVE_BYTES + delta);
+            } else {
+                LIVE_BYTES = LIVE_BYTES.saturating_sub((old_req - new_length) as u64);
+            }
             return ptr; // grows in place within the span's capacity
         }
-        let new_ptr = roc_alloc(new_length, alignment);
+        let new_ptr = alloc_span(new_length, alignment);
         if new_ptr.is_null() {
             return new_ptr;
         }
@@ -403,6 +493,15 @@ pub extern "C" fn roc_realloc(ptr: *mut u8, new_length: usize, alignment: usize)
         // full usable region is safe because it is all inside the old span.
         core::ptr::copy_nonoverlapping(ptr, new_ptr, usable);
         release_span(span);
+        REALLOC_COUNT += 1;
+        REALLOC_MOVED_COUNT += 1;
+        if new_length >= old_req {
+            let delta = (new_length - old_req) as u64;
+            ALLOC_REQUESTED_BYTES += delta;
+            record_live_bytes(LIVE_BYTES + delta);
+        } else {
+            LIVE_BYTES = LIVE_BYTES.saturating_sub((old_req - new_length) as u64);
+        }
         new_ptr
     }
 }
@@ -485,6 +584,8 @@ type AttrTag = abi::AttributeType52Tag;
 type Cmd = abi::CmdType36;
 type CmdTag = abi::CmdType36Tag;
 type CallPayload = abi::CmdType36CallPayload;
+type CallKeyedPayload = abi::CmdType36CallKeyedPayload;
+type CancelPayload = abi::CmdType36CancelPayload;
 type SendPayload = abi::CmdType36SendPayload;
 /// `Sub(msg)`: a nominal record `{ id : Str, args : List(U8), on_event :
 /// Box(List(U8) -> Box(msg)) }` (fields in layout order: by name).
@@ -625,7 +726,7 @@ const OP_SET_TEXT: u32 = 5; // node_idx, str_ptr, str_len; retarget a text node'
 const OP_REPLACE: u32 = 6; // node_idx, old_span, n_words, <build ops...>: swap a subtree (old_span nodes in pre-order) for a fresh one
 const OP_PATCH_ATTRS: u32 = 10; // node_idx, n_words, <attr ops...>; apply an attribute diff (sets + removals)
 const OP_REORDER: u32 = 12; // parent_idx, old_span, n_children, n_kept, n_removed, start*, <descriptors...>: rewrite a child list
-const OP_REFRESH_HANDLERS: u32 = 16; // node_idx, n_entries, (name_ptr, name_len, handler_id)*; retarget bound handlers
+const OP_REFRESH_HANDLERS: u32 = 16; // node_idx, n_entries, (name_sref id | 2 vis_id)*; retarget bound handlers
 // Removal ops, only inside a PATCH_ATTRS payload. The host diffs the two
 // attribute lists itself and emits exactly what changed, so the runtime
 // keeps no per-node record of what was set.
@@ -1593,6 +1694,44 @@ unsafe fn lazy_mark_live(off: usize) {
     }
 }
 
+/// Tombstone the index slot mapping `(cb, entry)`.
+unsafe fn idx_remove_one(cb: usize, entry: usize) {
+    if LAZY_IDX_CAP == 0 {
+        return;
+    }
+    let mut i = idx_hash(cb, LAZY_IDX_CAP);
+    loop {
+        let s = idx_slot(i);
+        if *s == IDX_EMPTY {
+            return;
+        }
+        if *s == cb as u32 && *s.add(1) as usize == entry {
+            *s = IDX_TOMB;
+            return;
+        }
+        i = (i + 1) & (LAZY_IDX_CAP - 1);
+    }
+}
+
+/// Update the index slot mapping `(cb, from_entry)` to point to `to_entry`.
+unsafe fn idx_move_entry(cb: usize, from_entry: usize, to_entry: usize) {
+    if LAZY_IDX_CAP == 0 {
+        return;
+    }
+    let mut i = idx_hash(cb, LAZY_IDX_CAP);
+    loop {
+        let s = idx_slot(i);
+        if *s == IDX_EMPTY {
+            return;
+        }
+        if *s == cb as u32 && *s.add(1) as usize == from_entry {
+            *s.add(1) = to_entry as u32;
+            return;
+        }
+        i = (i + 1) & (LAZY_IDX_CAP - 1);
+    }
+}
+
 /// Drop retained subtrees whose thunks are no longer in the retained tree.
 /// Runs after the previous tree has been dropped and before anything else
 /// allocates, so stale keys cannot alias a reused address. The dropped
@@ -1615,29 +1754,40 @@ unsafe fn lazy_sweep() {
     while i < LAZY_LEN {
         let e = lazy_entry(i);
         if *e.add(2) == 0 {
+            let dead_cb = *e as usize;
             let node = *e.add(1) as usize;
             abi::roc_drop_view(*(node as *const abi::HtmlType99));
             roc_dealloc(node as *mut u8, 8);
             if *e.add(4) > 0 {
                 LAZY_NESTED -= 1;
             }
-            let last = lazy_entry(LAZY_LEN - 1);
-            *e = *last;
-            *e.add(1) = *last.add(1);
-            *e.add(2) = *last.add(2);
-            *e.add(3) = *last.add(3);
-            *e.add(4) = *last.add(4);
-            LAZY_LEN -= 1;
+            let last_idx = LAZY_LEN - 1;
+            idx_remove_one(dead_cb, i);
+            if i != last_idx {
+                let last = lazy_entry(last_idx);
+                let last_cb = *last as usize;
+                *e = *last;
+                *e.add(1) = *last.add(1);
+                *e.add(2) = *last.add(2);
+                *e.add(3) = *last.add(3);
+                *e.add(4) = *last.add(4);
+                idx_move_entry(last_cb, last_idx, i);
+            }
+            LAZY_LEN = last_idx;
             removed = true;
         } else {
             i += 1;
         }
     }
-    // The swap-removals above moved entries, so their index rows are stale.
-    // One rebuild fixes them all (and purges tombstones). Steady-state
-    // renders remove nothing and skip this.
+    // Single/few evictions stay O(1) via the in-place tombstone + move above;
+    // only rebuild when tombstones accumulate past a quarter of capacity (or
+    // total used slots hit the 3/4 load limit) to purge tombstones and keep
+    // probe chains short. Steady-state renders remove nothing and skip this.
     if removed && LAZY_IDX_CAP != 0 {
-        idx_rebuild(LAZY_IDX_CAP);
+        let tombs = LAZY_IDX_USED - LAZY_LEN;
+        if tombs * 4 >= LAZY_IDX_CAP || LAZY_IDX_USED * 4 >= LAZY_IDX_CAP * 3 {
+            idx_rebuild(LAZY_IDX_CAP);
+        }
     }
 }
 
@@ -1664,17 +1814,16 @@ const ATTRS_SAME: u32 = 0; // nothing to emit
 const ATTRS_REFRESH: u32 = 1; // only the handler boxes changed: refresh their ids
 const ATTRS_CHANGED: u32 = 2; // anything else: full attribute patch
 
-/// Classify the difference between two elements' attribute lists. Handler
-/// boxes are freshly allocated every render, so comparing them is pointless.
-/// What matters is whether everything AROUND the boxes (names, flags, value
-/// props, key filters, string/bool attrs) is unchanged. Then the runtime
-/// only needs the new box ids (`OP_REFRESH_HANDLERS`), which skips the full
-/// attribute rewrite that would otherwise run for every handler-carrying
-/// element on every diff. File and visibility handlers stay on the full-patch
-/// path: they are rare, and their setup (input wiring, observers) lives in
-/// the runtime's attribute code. `value` and `checked` are ordinary
-/// attributes here: the runtime pins their DOM properties after the event
-/// that changed them (see restoreControl), so an unchanged one emits nothing.
+/// Classify the difference between two elements' attribute lists. When
+/// everything around handler boxes (names, flags, value props, key filters,
+/// visibility margin/key, string/bool attrs) is unchanged, compare the handler
+/// box pointers: if every box pointer matches (safe because `PREV_ROOT` stays
+/// alive across `diff()`, so an equal pointer means both trees hold a live ref
+/// to the same allocation or static box), nothing needs emitting (`ATTRS_SAME`).
+/// Otherwise emit the compact id refresh (`OP_REFRESH_HANDLERS`). `value` and
+/// `checked` are ordinary attributes here: the runtime pins their DOM
+/// properties after the event that changed them (see restoreControl), so an
+/// unchanged one emits nothing.
 unsafe fn attrs_delta(old_off: usize, new_off: usize) -> u32 {
     let old_count = read_u32(old_off + ATTRS_OFFSET + LIST_LEN_OFFSET) as usize;
     let new_count = read_u32(new_off + ATTRS_OFFSET + LIST_LEN_OFFSET) as usize;
@@ -1683,6 +1832,9 @@ unsafe fn attrs_delta(old_off: usize, new_off: usize) -> u32 {
     }
     let old_attrs = read_u32(old_off + ATTRS_OFFSET) as usize;
     let new_attrs = read_u32(new_off + ATTRS_OFFSET) as usize;
+    if old_attrs == new_attrs {
+        return ATTRS_SAME;
+    }
     let mut handlers = false;
     for i in 0..new_count {
         let a = old_attrs + i * ATTR_STRIDE;
@@ -1704,7 +1856,9 @@ unsafe fn attrs_delta(old_off: usize, new_off: usize) -> u32 {
                 {
                     return ATTRS_CHANGED;
                 }
-                handlers = true;
+                if read_u32(a + ATTR_MSG_BOX) != read_u32(b + ATTR_MSG_BOX) {
+                    handlers = true;
+                }
             }
             ATTR_PROPERTY_HANDLER => {
                 if !(str_eq(a, b)
@@ -1714,7 +1868,9 @@ unsafe fn attrs_delta(old_off: usize, new_off: usize) -> u32 {
                 {
                     return ATTRS_CHANGED;
                 }
-                handlers = true;
+                if read_u32(a + ATTR_PROPERTY_CB) != read_u32(b + ATTR_PROPERTY_CB) {
+                    handlers = true;
+                }
             }
             ATTR_POINTER_HANDLER => {
                 if !(str_eq(a, b)
@@ -1723,7 +1879,9 @@ unsafe fn attrs_delta(old_off: usize, new_off: usize) -> u32 {
                 {
                     return ATTRS_CHANGED;
                 }
-                handlers = true;
+                if read_u32(a + ATTR_POINTER_CB) != read_u32(b + ATTR_POINTER_CB) {
+                    handlers = true;
+                }
             }
             ATTR_KEY_HANDLER => {
                 if !(str_eq(a, b)
@@ -1733,7 +1891,22 @@ unsafe fn attrs_delta(old_off: usize, new_off: usize) -> u32 {
                 {
                     return ATTRS_CHANGED;
                 }
-                handlers = true;
+                if read_u32(a + ATTR_KEY_HANDLER_CB) != read_u32(b + ATTR_KEY_HANDLER_CB) {
+                    handlers = true;
+                }
+            }
+            ATTR_FILE_HANDLER => {
+                if read_u32(a) != read_u32(b) {
+                    handlers = true;
+                }
+            }
+            ATTR_VISIBILITY_HANDLER => {
+                if !(str_eq(a, b) && str_eq(a + ATTR_VIS_KEY, b + ATTR_VIS_KEY)) {
+                    return ATTRS_CHANGED;
+                }
+                if read_u32(a + ATTR_VIS_MSG) != read_u32(b + ATTR_VIS_MSG) {
+                    handlers = true;
+                }
             }
             _ => return ATTRS_CHANGED,
         }
@@ -1889,7 +2062,7 @@ unsafe fn key_lists_eq(a: usize, b: usize) -> bool {
 }
 
 /// Emit the compact handler-id refresh for an element whose attributes are
-/// unchanged apart from its freshly boxed handlers (see `attrs_delta`).
+/// unchanged apart from its re-boxed handlers (see `attrs_delta`).
 unsafe fn emit_refresh_handlers(my: usize, new_off: usize) {
     count_patch(PATCH_REFRESH);
     push(OP_REFRESH_HANDLERS);
@@ -1901,15 +2074,34 @@ unsafe fn emit_refresh_handlers(my: usize, new_off: usize) {
     let count = read_u32(new_off + ATTRS_OFFSET + LIST_LEN_OFFSET) as usize;
     for i in 0..count {
         let a = attrs + i * ATTR_STRIDE;
-        let id = match *((a + ATTR_DISC_OFFSET) as *const u8) {
-            ATTR_MSG_HANDLER => read_u32(a + ATTR_MSG_BOX),
-            ATTR_PROPERTY_HANDLER => read_u32(a + ATTR_PROPERTY_CB),
-            ATTR_POINTER_HANDLER => read_u32(a + ATTR_POINTER_CB),
-            ATTR_KEY_HANDLER => read_u32(a + ATTR_KEY_HANDLER_CB),
+        match *((a + ATTR_DISC_OFFSET) as *const u8) {
+            ATTR_MSG_HANDLER => {
+                push_sref_str(a);
+                push(read_u32(a + ATTR_MSG_BOX));
+            }
+            ATTR_PROPERTY_HANDLER => {
+                push_sref_str(a);
+                push(read_u32(a + ATTR_PROPERTY_CB));
+            }
+            ATTR_POINTER_HANDLER => {
+                push_sref_str(a);
+                push(read_u32(a + ATTR_POINTER_CB));
+            }
+            ATTR_KEY_HANDLER => {
+                push_sref_str(a);
+                push(read_u32(a + ATTR_KEY_HANDLER_CB));
+            }
+            ATTR_FILE_HANDLER => {
+                push_sref(FILE_EVENT_NAME.as_ptr() as u32, FILE_EVENT_NAME.len() as u32);
+                push(read_u32(a));
+            }
+            ATTR_VISIBILITY_HANDLER => {
+                // Sentinel head 2 is disjoint from sref tags 0, 1, 3.
+                push(2);
+                push(read_u32(a + ATTR_VIS_MSG));
+            }
             _ => continue,
-        };
-        push_sref_str(a);
-        push(id);
+        }
         n += 1;
     }
     set_word(count_pos, n);
@@ -2515,6 +2707,7 @@ pub extern "C" fn js_alloc(len: usize) -> usize {
         if p == 0 {
             core::arch::wasm32::unreachable();
         }
+        JS_ALLOC_COUNT += 1;
         *(p as *mut isize) = 1; // refcount: owned; Roc frees it when consumed
         p + 4
     }
@@ -2596,18 +2789,31 @@ unsafe fn str_from_parts(ptr: usize, len: usize) -> RocStr {
 //   LISTEN START: [3, slot, id_ptr, id_len, args_ptr, args_len]
 //                     (from sync_subs; events go to dispatch_sub_bytes)
 //   SUB STOP:     [4, slot]   (from sync_subs)
+//   CALL KEYED:   [5, cb, key_ptr, key_len, id_ptr, id_len, args_ptr, args_len]
+//                     (like CALL, cancelled by key on supersede or CANCEL)
+//   CANCEL:       [6, key_ptr, key_len]
+//                     (abort any active CALL KEYED with this key)
 // Strings and bytes are pushed as host-owned copies (the effect list that
 // produced them is dropped right after queuing); `effects_clear` frees them
 // once JS has decoded the batch.
 const CMD_STRIDE: usize = size_of::<Cmd>();
 const CMD_DISC_OFFSET: usize = offset_of!(Cmd, tag);
 const CMD_CALL: u8 = CmdTag::Call as u8;
+const CMD_CALL_KEYED: u8 = CmdTag::CallKeyed as u8;
+const CMD_CANCEL: u8 = CmdTag::Cancel as u8;
 const CMD_CONSOLE_LOG: u8 = CmdTag::ConsoleLog as u8;
 const CMD_SEND: u8 = CmdTag::Send as u8;
 // Call(Str id, List(U8) args, Box callback).
 const CALL_ID: usize = offset_of!(CallPayload, _0);
 const CALL_ARGS: usize = offset_of!(CallPayload, _1);
 const CALL_CB: usize = offset_of!(CallPayload, _2);
+// CallKeyed(Str key, Str id, List(U8) args, Box callback).
+const CALL_KEYED_KEY: usize = offset_of!(CallKeyedPayload, _0);
+const CALL_KEYED_ID: usize = offset_of!(CallKeyedPayload, _1);
+const CALL_KEYED_ARGS: usize = offset_of!(CallKeyedPayload, _2);
+const CALL_KEYED_CB: usize = offset_of!(CallKeyedPayload, _3);
+// Cancel(Str key).
+const CANCEL_KEY: usize = offset_of!(CancelPayload, _0);
 // Send(Str id, List(U8) args).
 const SEND_ID: usize = offset_of!(SendPayload, _0);
 const SEND_ARGS: usize = offset_of!(SendPayload, _1);
@@ -2622,6 +2828,8 @@ const EFFECT_CALL: u32 = 1;
 const EFFECT_SEND: u32 = 2;
 const EFFECT_LISTEN_START: u32 = 3;
 const EFFECT_SUB_STOP: u32 = 4;
+const EFFECT_CALL_KEYED: u32 = 5;
+const EFFECT_CANCEL: u32 = 6;
 
 static mut EFFECTS_PTR: usize = 0;
 static mut EFFECTS_CAP: usize = 0;
@@ -2674,6 +2882,20 @@ unsafe fn run_cmds<T>(cmds: &abi::RocList<T>) {
                 push_effect_str(c + CALL_ID);
                 let args = &*((c + CALL_ARGS) as *const abi::RocListWith<u8, false>);
                 push_effect_copy(args.elements as usize, args.length);
+            }
+            CMD_CALL_KEYED => {
+                let cb = read_u32(c + CALL_KEYED_CB) as usize;
+                incref(cb); // held by JS until the reply dispatches or is cancelled
+                push_effect(EFFECT_CALL_KEYED);
+                push_effect(cb as u32);
+                push_effect_str(c + CALL_KEYED_KEY);
+                push_effect_str(c + CALL_KEYED_ID);
+                let args = &*((c + CALL_KEYED_ARGS) as *const abi::RocListWith<u8, false>);
+                push_effect_copy(args.elements as usize, args.length);
+            }
+            CMD_CANCEL => {
+                push_effect(EFFECT_CANCEL);
+                push_effect_str(c + CANCEL_KEY);
             }
             CMD_SEND => {
                 push_effect(EFFECT_SEND);
@@ -2983,6 +3205,13 @@ pub extern "C" fn effects_clear() {
             i += 1;
             if kind == EFFECT_SUB_STOP {
                 i += 1; // slot
+            } else if kind == EFFECT_CALL_KEYED {
+                i += 1; // callback
+                i = free_effect_copy(w, i); // key
+                i = free_effect_copy(w, i); // id
+                i = free_effect_copy(w, i); // args
+            } else if kind == EFFECT_CANCEL {
+                i = free_effect_copy(w, i); // key
             } else {
                 if kind != EFFECT_SEND {
                     i += 1; // callback or slot

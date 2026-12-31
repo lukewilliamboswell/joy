@@ -52,6 +52,7 @@ handle.dispatchValue = (id, value) => dispatchValue(id, value);
 // `seen` says the app this runtime succeeds was told `live` is in view, when it
 // is, so the observer does not tell this one again.
 const adopt = (fresh, live, seen) => {
+  releaseDirect(fresh);
   for (const [name, d] of fresh[EVENTS] ?? []) if (d) setHandler(live, name, d);
   if (fresh[LIVE]) live[LIVE] = fresh[LIVE];
   const v = nodeVis.get(fresh);
@@ -82,7 +83,6 @@ handle.hooks = {
   reader: (bytes) => new WireReader(bytes),
   adopt,
   pin: restoreControl,
-  listeners: [domListener, compositionListener],
   nodes: () => nodeList,
   // The attributes this runtime's view put on `node`, or undefined for an
   // element it never set one on, like one it took over from the server.
@@ -96,14 +96,18 @@ handle.hooks = {
   // each node that was kept named in `kept`.
   setRoot: (node, kept) => {
     root = node;
+    for (const [name, off] of delegatedEvents) {
+      releaseListener(off);
+      delegatedEvents.set(name, bind(root, name, delegatedListener));
+    }
     nodeList = nodeList.map((n) => kept.get(n) ?? n);
   },
   // What outlives one wasm instance when the app is hot reloaded into another:
   // outgoing port handlers, picked files and their ids, what to run on unmount,
   // what features keep for the app, and the perf counters.
-  shared: () => ({ outPorts, files, fileIds, unmountHooks, owned, perf }),
+  shared: () => ({ outPorts, files, fileIds, unmountHooks, fileReleaseHooks, unmountController, owned, perf }),
   share: (from) => {
-    ({ outPorts, files, fileIds, unmountHooks, owned, perf } = from);
+    ({ outPorts, files, fileIds, unmountHooks, fileReleaseHooks, unmountController, owned, perf } = from);
   },
 };
 

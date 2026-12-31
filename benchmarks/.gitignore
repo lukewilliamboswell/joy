@@ -3,3 +3,5 @@
 history.jsonl
 HISTORY.md
 runs/
+roc-star/.roc-star/
+roc-star/bench-out/

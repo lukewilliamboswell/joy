@@ -29,7 +29,7 @@ A client-side counter:
 ```roc
 app [Model, Msg, init, update, view, subscriptions] {
     pf: platform "https://github.com/niclas-ahden/joy/releases/download/0.35.1/FtRCTy7CSPSdS2vLzGJPwYfcGurQfoaADXPNT8aJBBCr.tar.zst",
-    html: "https://github.com/niclas-ahden/joy-html/releases/download/0.18.0/6XAQypURmG12GNMHHZmjcXVGtctYy52mmPZoaUMWejRK.tar.zst",
+    html: "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst",
 }
 
 import html.Html exposing [div, button, text]
@@ -152,9 +152,31 @@ $ ./examples.roc             # the suite of each example that has one (examples/
 
 `./tests.roc` and `./e2e.roc` build at `--opt=dev`, the quickest while you work. Add `--opt=speed` to test the builds an app ships with. CI runs every level, and each one builds into its own `build/<opt>/`.
 
+**Native scenarios** can use `pf.Test.replay` to drive typed steps through the app's own `init`, `update` and `subscriptions`. The adapter supplies two functions.
+
+* `advance` receives the current test session, the adapter's context and one step. Query the app's view using `html.Query`, send a message or respond to an effect with the usual `pf.Test` helpers.
+* `observe` updates the context when the app sends a command or starts or stops a subscription. Use `Test.deliver_sub_exact` with the identity from `Started` to answer a particular source. Listeners sharing that identity receive the answer together.
+
+The result identifies the first failing step by its zero-based index. Map it to the source location in the original scenario. Keep checks that depend on real focus, layout and browser APIs in the browser suite.
+
+For a native runner that reads scenario files, use a CLI platform and import Joy from the source checkout as a package, for example `pf: "../joy/platform/package.roc"`. This exposes the same Roc modules as the browser platform without linking the Wasm host. Keep the app's `html` dependency identical to the one in the package header.
+
 **The fake-DOM harnesses** in `tests/` mount the built apps on a fake DOM and cover the app and runtime logic.
 
 * They find elements the way the browser suite does: by role and accessible name, label or test id (`byRole`, `byLabel` and `byTestId` in `tests/fakedom.mjs`).
 * They can put a work budget on a step. `meter` in `tests/harness.mjs` counts patch ops and DOM mutations, so a test can check that a click cost one text write and no rebuild.
+
+For tests that share a process, import `createFakeDocument` from `tests/fakedom.mjs`. Each document owns its selectors, focus, dialogs, location, listeners and recorded calls. Use `page.others` for external edits and `countingDom(page.dom)` for work budgets. Pass `{ root: parsedCopy(source) }` to hydrate an existing tree.
+
+```js
+const page = createFakeDocument({ url: '/inbox' });
+const app = await mount({ wasm, root: page.root, dom: page.dom, flags: '' });
+try {
+  // Drive the app and inspect page.focused.el or page.navigations.
+} finally {
+  app.unmount();
+  page.dispose();
+}
+```
 
 **The browser suite** in `tests/e2e/` runs on [roc-spec](https://github.com/niclas-ahden/roc-spec) and [roc-playwright](https://github.com/niclas-ahden/roc-playwright). It covers the parts which actually need a real browser, such as event dispatch and bubbling, `<dialog>`, the History API, WebCrypto, fetch, real timers, keyboard and mouse input, and recording from a fake microphone.
