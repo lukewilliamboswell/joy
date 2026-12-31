@@ -305,22 +305,7 @@ Http := [].{
 	as_request : Effect(msg) -> Try(Request, [NotHttp])
 	as_request = |effect|
 		match effect.describe() {
-			Call({ id: "joy/http/send", args }) => {
-				r = Wire.reader(args)
-				(method_str, r1) = r.str().map_err(|_| NotHttp)?
-				(uri, r2) = r1.str().map_err(|_| NotHttp)?
-				(count, r3) = r2.u32().map_err(|_| NotHttp)?
-				(headers, r4) = read_headers(r3, count, []).map_err(|_| NotHttp)?
-				(body, r5) = r4.bytes().map_err(|_| NotHttp)?
-				(timeout, _) = r5.u64().map_err(|_| NotHttp)?
-				Ok({
-					method: str_to_method(method_str),
-					uri,
-					headers,
-					body,
-					timeout_ms: u64_to_timeout(timeout),
-				})
-			}
+			Call({ id: "joy/http/send", args }) => decode_request(args).map_ok(|req| req.request).map_err(|_| NotHttp)
 			_ => Err(NotHttp)
 		}
 
@@ -354,11 +339,21 @@ Http := [].{
 
 	## For tests. Deliver an [Http.Response] to an HTTP request effect
 	## (`joy/http/send` or `joy/http/send_file`), returning the message its
-	## callback produces.
+	## callback produces. A bounded request checks both the declared length
+	## and the body bytes, as the browser does.
 	respond : Effect(msg), Response -> Try(msg, [NotHttp])
 	respond = |effect, resp|
 		match effect.describe() {
-			Call({ id: "joy/http/send", .. }) | Call({ id: "joy/http/send_file", .. }) =>
+			Call({ id: "joy/http/send", args }) => {
+				{ max_bytes, .. } = decode_request(args).map_err(|_| NotHttp)?
+				answer = if max_bytes > 0 and is_over_limit(resp, max_bytes) {
+					{ status: 2, headers: [], body: [] }
+				} else {
+					resp
+				}
+				effect.deliver(encode_response(answer)).map_err(|_| NotHttp)
+			}
+			Call({ id: "joy/http/send_file", .. }) =>
 				effect.deliver(encode_response(resp)).map_err(|_| NotHttp)
 			_ => Err(NotHttp)
 		}
@@ -400,6 +395,42 @@ send_file = |method, url, headers, { file, start, len }, timeout, on_result|
 request_head : Str, Str, List(Http.Header) -> Wire.Writer
 request_head = |method, url, headers|
 	headers.fold(Wire.writer({}).str(method).str(url).u32(headers.len().to_u32_wrap()), |w, h| w.str(h.name).str(h.value))
+
+## Keep the response limit alongside the public request fields when simulating a call.
+decode_request : List(U8) -> Try({ request : Http.Request, max_bytes : U64 }, Wire.Problem)
+decode_request = |args| {
+	(method, r1) = Wire.reader(args).str()?
+	(uri, r2) = r1.str()?
+	(count, r3) = r2.u32()?
+	(headers, r4) = read_headers(r3, count, [])?
+	(body, r5) = r4.bytes()?
+	(timeout, r6) = r5.u64()?
+	(max_bytes, end) = r6.u64()?
+	{} = end.finish()?
+	Ok({
+		request: { method: str_to_method(method), uri, headers, body, timeout_ms: u64_to_timeout(timeout) },
+		max_bytes,
+	})
+}
+
+## Browser fetch checks a declared length before reading and also counts the bytes it receives.
+is_over_limit : Http.Response, U64 -> Bool
+is_over_limit = |response, limit| {
+	if response.body.len() > limit {
+		return True
+	}
+	response.headers.any(
+		|header| {
+			if header.name.with_ascii_lowercased() != "content-length" {
+				return False
+			}
+			match U64.from_str(header.value.trim()) {
+				Ok(size) => size > limit
+				Err(_) => False
+			}
+		},
+	)
+}
 
 # The answer's status, headers and body. A reply that is not an answer (a
 # runtime.js without the http feature, say) is a request that never
@@ -740,4 +771,30 @@ expect {
 	Http.as_request(other_call) == Err(NotHttp)
 		and Http.respond(other_call, { status: 200, headers: [], body: [] }) == Err(NotHttp)
 		and Http.fail(other_call, Timeout) == Err(NotHttp)
+}
+
+## Mocked HTTP responses enforce the byte bound for declared and actual sizes, including UTF-8.
+expect {
+	bounded = Http.get_bounded("/bounded", 3, bounded_label)
+	reply = |body, headers| { status: 200, body: body.to_utf8(), headers }
+	Http.respond(bounded, reply("abc", [])) == Ok("ok:200")
+		and Http.respond(bounded, reply("abc", [{ name: "content-length", value: "3" }])) == Ok("ok:200")
+		and Http.respond(bounded, reply("éé", [])) == Ok("too_large")
+		and Http.respond(bounded, reply("abcd", [{ name: "content-length", value: "3" }])) == Ok("too_large")
+		and Http.respond(bounded, reply("ab", [{ name: "Content-Length", value: "4" }])) == Ok("too_large")
+		and Http.respond(Http.get_bounded("/all", 0, bounded_label), reply("abcd", [])) == Ok("ok:200")
+		and Http.fail(bounded, Timeout) == Ok("timeout")
+}
+
+## The test transport rejects incomplete and extended request frames before delivery.
+expect {
+	missing = request_head("GET", "/incomplete", []).bytes([]).u64(0).done()
+	trailing = request_head("GET", "/trailing", []).bytes([]).u64(0).u64(3).u16(9).done()
+	[missing, trailing].all(
+		|bytes| {
+			call = Effect.call("joy/http/send", bytes, |_| "unexpected")
+			Http.as_request(call) == Err(NotHttp)
+				and Http.respond(call, { status: 200, body: [], headers: [] }) == Err(NotHttp)
+		},
+	)
 }
