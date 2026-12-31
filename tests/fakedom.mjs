@@ -292,7 +292,10 @@ const nodeOps = {
       const n = stack.pop();
       inTree.add(n);
       if (!n.byOthers) want.push(n);
-      if (n.children) for (let k = n.children.length - 1; k >= 0; k--) stack.push(n.children[k]);
+      // A nested sub-app slot owns its own children and verifies them with its own checkNodes.
+      if (n.children && !n.attrs?.has('data-joy-slot')) {
+        for (let k = n.children.length - 1; k >= 0; k--) stack.push(n.children[k]);
+      }
     }
     const got = nodes.filter((n) => inTree.has(n));
     let k = 0;
@@ -343,6 +346,15 @@ const textContent = (n) => (n instanceof El ? n.children.map(textContent).join('
 function matches(el, selector) {
   if (selector.startsWith('#')) return el.attrs.get('id') === selector.slice(1);
   if (selector.startsWith('.')) return (el.attrs.get('class') ?? '').split(/\s+/).includes(selector.slice(1));
+  if (selector.startsWith('[') && selector.endsWith(']')) {
+    const inner = selector.slice(1, -1);
+    const eq = inner.indexOf('=');
+    if (eq === -1) return el.attrs.has(inner);
+    const name = inner.slice(0, eq).trim();
+    const raw = inner.slice(eq + 1).trim();
+    const val = (raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")) ? raw.slice(1, -1) : raw;
+    return el.attrs.get(name) === val;
+  }
   return el.tag === selector;
 }
 
@@ -450,7 +462,10 @@ function makeDocument(root, url) {
   const attached = root
     ? () => queryAll(root, () => true)
     : () => elements.filter(el => el.isConnected);
-  const findElement = selector => attached().find(el => matches(el, selector)) ?? null;
+  const findElement = (selector, within = null) => {
+    const list = within ? queryAll(within, () => true) : attached();
+    return list.find(el => matches(el, selector)) ?? null;
+  };
   const findDialog = selector => root
     ? attached().find(el => el.tag === 'dialog' && matches(el, selector)) ?? null
     : dialogs.findLast(el => el.isConnected && matches(el, selector)) ?? null;
@@ -486,7 +501,7 @@ function makeDocument(root, url) {
       return el !== null;
     },
     // The element a feature module looks up, by the same selectors.
-    element: (selector) => findElement(selector),
+    element: (selector, within = null) => findElement(selector, within),
     onGlobal: (event, fn) => {
       const listener = { event, fn, active: true };
       globalListeners.push(listener);

@@ -255,8 +255,15 @@ export function foreignAttr(ns, key) {
 // that the functions it wraps are function declarations, that what it shares
 // between wasm instances is `let`, and that dispatches pass along where they
 // came from, which only it reads.
-export function makeRuntime(exports, dom, root, hydrate = false, others = null) {
+const NODE_CLEANUP = Symbol('joyNodeCleanup');
+
+export function makeRuntime(exports, dom, root, hydrate = false, others = null, extra = null) {
   const { memory } = exports;
+  const localEffects = extra?.effects ?? null;
+  const localSubscriptions = extra?.subscriptions ?? null;
+  const onCrash = extra?.onCrash ?? null;
+  const loadModule = extra?.loadModule ?? null;
+  let starting = false;
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let nodeList = []; // DOM nodes in pre-order, matching the host's node indices
@@ -1288,10 +1295,17 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     return { claimed: hadKids, nodes };
   }
 
-  // Disconnect observers and direct bindings as their subtree leaves the
-  // view. A move keeps the node and its existing bindings.
+  // Disconnect observers, nested sub-apps and direct bindings as their subtree
+  // leaves the view. A move keeps the node and its existing bindings.
+  let nodeCleanups = 0;
   function cleanupSubtree(node) {
-    if (visCount === 0 && directListeners.size === 0) return;
+    if (visCount === 0 && directListeners.size === 0 && nodeCleanups === 0) return;
+    const cleanup = node[NODE_CLEANUP];
+    if (cleanup) {
+      delete node[NODE_CLEANUP];
+      nodeCleanups--;
+      try { cleanup(); } catch {}
+    }
     releaseDirect(node);
     const v = nodeVis.get(node);
     if (v) { v.disconnect(); nodeVis.delete(node); visCount--; }
@@ -1741,7 +1755,12 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
       for (const e of effects) runEffect(e);
     } catch (err) {
       alive = false;
-      throw crashed(err);
+      const wrapped = crashed(err);
+      if (!starting && onCrash) {
+        onCrash(wrapped);
+        return;
+      }
+      throw wrapped;
     } finally {
       stepping = false;
       if (perf.enabled) {
@@ -1875,7 +1894,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // what is passed.
   function runById(e, host = featureHost) {
     if (e.unmarked) throw unmarked(e.effect);
-    const run = definedEffects.get(e.effect);
+    const run = localEffects?.get(e.effect) ?? definedEffects.get(e.effect);
     if (run === undefined) throw missing(e.effect);
     const args = new WireReader(e.args);
     const answer = run(args, host);
@@ -1891,7 +1910,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // A feature's events (Sub.listen), stopped when the host stops the
   // subscription.
   function listenFeature(e) {
-    const start = e.unmarked ? undefined : definedSubscriptions.get(e.effect);
+    const start = e.unmarked ? undefined : (localSubscriptions?.get(e.effect) ?? definedSubscriptions.get(e.effect));
     if (start === undefined) {
       console.error(`Joy: ${(e.unmarked ? unmarked(e.effect) : missing(e.effect)).message}`);
       return;
@@ -1973,6 +1992,26 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
       if (!owned.has(name)) owned.set(name, make());
       return owned.get(name);
     },
+    // Stream-compile and cache a child WebAssembly module by URL or bytes.
+    compileModule: (wasm) => compileModule(wasm, loadModule),
+    prefetchModule: (wasm) => prefetch(wasm, loadModule),
+    // Mount a child Joy runtime sharing this host's DOM adapter, module loader,
+    // and any per-mount effect/subscription overrides (with child maps taking precedence).
+    mountChild: (opts) => {
+      const mergedEffects = localEffects || opts.effects
+        ? new Map([...(localEffects ?? []), ...(opts.effects ?? [])])
+        : null;
+      const mergedSubs = localSubscriptions || opts.subscriptions
+        ? new Map([...(localSubscriptions ?? []), ...(opts.subscriptions ?? [])])
+        : null;
+      return mount({ dom, loadModule, ...opts, effects: mergedEffects, subscriptions: mergedSubs });
+    },
+    // Run `fn` if `node` leaves this runtime's rendered DOM tree.
+    onNodeLeave: (node, fn) => {
+      if (node[NODE_CLEANUP]) nodeCleanups--;
+      if (fn) { node[NODE_CLEANUP] = fn; nodeCleanups++; }
+      else delete node[NODE_CLEANUP];
+    },
   };
   const featurePorts = new Map(); // name -> listener (joy/port/listen)
   let unmountHooks = [];
@@ -2052,10 +2091,15 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // messages and URL changes through its `on_url_change`.
   function start(flags = '') {
     const [fp, fl] = writeString(flags);
-    enter(() => {
-      exports.start(fp, fl);
-      return true; // first render is always a paint
-    });
+    starting = true;
+    try {
+      enter(() => {
+        exports.start(fp, fl);
+        return true; // first render is always a paint
+      });
+    } finally {
+      starting = false;
+    }
     deliverTypedAhead();
   }
 
@@ -2134,7 +2178,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   return handle;
 }
 
-const MOUNT_OPTIONS = ['wasm', 'root', 'flags', 'dom', 'setup', 'hydrate'];
+const MOUNT_OPTIONS = ['wasm', 'root', 'flags', 'dom', 'setup', 'hydrate', 'effects', 'subscriptions', 'onCrash', 'loadModule'];
 
 // ---------------------------------------------------------------------------
 // Features
@@ -2429,7 +2473,7 @@ const textDecoder = new TextDecoder();
 //          server's markup, so the claim may remove it or take it for the
 //          app's own (see dropStray in makeRuntime).
 export async function mount(options) {
-  const { wasm, root, flags, dom = browserDom, setup = null, hydrate = false } = options ?? {};
+  const { wasm, root, flags, dom = browserDom, setup = null, hydrate = false, effects = null, subscriptions = null, onCrash = null, loadModule = null } = options ?? {};
 
   // Named options make a typo silent by default, and each of these would fail
   // far from its cause: a misspelled `flags` looks like empty flags, and a
@@ -2451,11 +2495,11 @@ export async function mount(options) {
   // apart from the server's markup.
   const others = hydrate ? dom.watchOthers?.(root) ?? null : null;
   try {
-    let instance = await instantiate(wasm);
+    let instance = await instantiate(wasm, loadModule);
     await customEffects.catch((err) => {
       throw new Error(`Joy: the app's custom effects did not load, so it was not started. ${err?.message ?? err}`, { cause: err });
     });
-    let rt = makeRuntime(instance.exports, dom, root, hydrate, others);
+    let rt = makeRuntime(instance.exports, dom, root, hydrate, others, { effects, subscriptions, onCrash, loadModule });
     const app = { instance, dispatch: rt.dispatch, dispatchValue: rt.dispatchValue, sendPort: rt.sendPort, onPort: rt.onPort, unmount: rt.unmount, perf: rt.perf, hydration: rt.hydration };
     try {
       setup?.(app);
@@ -2472,25 +2516,81 @@ export async function mount(options) {
   }
 }
 
+// Compiled WebAssembly modules cached by URL so prefetched or revisited
+// sub-apps instantiate without re-fetching or re-compiling. Failed promises
+// are evicted so later attempts can retry.
+const compiledModules = new Map();
+
+export function evictModule(url) {
+  compiledModules.delete(url);
+}
+
+export function prefetch(wasm, loadModule = null) {
+  return compileModule(wasm, loadModule);
+}
+
+export function compileModule(wasm, loadModule = null) {
+  if (wasm instanceof WebAssembly.Module) return Promise.resolve(wasm);
+  if (typeof wasm !== 'string') {
+    return WebAssembly.compile(wasm).catch((err) => {
+      const wrapped = new Error(err?.message ?? String(err), { cause: err });
+      wrapped.name = 'CompileError';
+      throw wrapped;
+    });
+  }
+  const cacheKey = loadModule ? null : wasm;
+  if (cacheKey && compiledModules.has(cacheKey)) return compiledModules.get(cacheKey);
+  const promise = (async () => {
+    let source;
+    try {
+      if (loadModule) {
+        source = await loadModule(wasm);
+      } else {
+        const res = await fetch(wasm);
+        if (!res.ok) throw new Error(`could not fetch ${wasm} (${res.status} ${res.statusText})`);
+        source = res;
+      }
+    } catch (err) {
+      const wrapped = new Error(err?.message ?? String(err), { cause: err });
+      wrapped.name = 'FetchError';
+      throw wrapped;
+    }
+    if (source instanceof WebAssembly.Module) return source;
+    try {
+      if (typeof Response !== 'undefined' && source instanceof Response) {
+        if (typeof WebAssembly.compileStreaming === 'function' && source.headers.get('content-type')?.startsWith('application/wasm')) {
+          return await WebAssembly.compileStreaming(source);
+        }
+        return await WebAssembly.compile(await source.arrayBuffer());
+      }
+      return await WebAssembly.compile(source);
+    } catch (err) {
+      const wrapped = new Error(err?.message ?? String(err), { cause: err });
+      wrapped.name = 'CompileError';
+      throw wrapped;
+    }
+  })();
+  if (cacheKey) {
+    compiledModules.set(cacheKey, promise);
+    promise.catch(() => {
+      if (compiledModules.get(cacheKey) === promise) compiledModules.delete(cacheKey);
+    });
+  }
+  return promise;
+}
+
 // A URL streams from the network straight into the compiler, which is faster
 // than fetching the bytes first and saves every page the same three lines.
 // Streaming only works when the server labels the response `application/wasm`
 // though, and plenty of static hosts call it octet-stream, so check the header
 // rather than compiling a fallback out of a failure.
-async function instantiate(wasm) {
+async function instantiate(wasm, loadModule = null) {
   // A normal host declares no imports and ignores this object entirely. A
   // `joy_bench` build (see host.rs) imports a clock to time its phases, and
   // providing it unconditionally keeps instantiation uniform.
   const imports = { env: { joy_bench_now: () => performance.now() } };
-  if (typeof wasm !== 'string') {
-    return WebAssembly.instantiate(await WebAssembly.compile(wasm), imports);
-  }
-  const res = await fetch(wasm);
-  if (!res.ok) throw new Error(`mount: could not fetch ${wasm} (${res.status} ${res.statusText})`);
-  if (res.headers.get('content-type')?.startsWith('application/wasm')) {
-    return (await WebAssembly.instantiateStreaming(res, imports)).instance;
-  }
-  return WebAssembly.instantiate(await WebAssembly.compile(await res.arrayBuffer()), imports);
+  const mod = await compileModule(wasm, loadModule);
+  return WebAssembly.instantiate(mod, imports);
 }
 
 // Write a text control's value and keep the caret where the user had it.
