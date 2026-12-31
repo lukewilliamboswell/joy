@@ -45,6 +45,7 @@ main! = |args| {
 	opt = Args.check_opt!(config.opt)?
 
 	Path.utf8("platform/targets/wasm32").create_all!()?
+	Path.utf8("subapp/targets/wasm32").create_all!()?
 	Path.utf8("build/${opt}").create_all!()?
 
 	hot = !(Env.var_str!("JOY_HOT") ?? "").is_empty()
@@ -215,6 +216,7 @@ build_host! = |hot, every_app| {
 			.concat(joy_bench)
 			.concat(["host/host.rs", "-o", "platform/targets/wasm32/host.wasm"]),
 	)?
+	Path.utf8("subapp/targets/wasm32/host.wasm").write_bytes!(Path.utf8("platform/targets/wasm32/host.wasm").read_bytes!()?)?
 	# A full build leaves the host ./joy dev links too, so the tests that run it
 	# side by side do not each set out to build it.
 	if hot or every_app {

@@ -16,9 +16,10 @@ watch_output.log
 # Generated build outputs (new-compiler platform)
 build/
 platform/targets/
+subapp/targets/
 
 # Local working notes
-notes/
+/notes/
 
 # Platform bundles from ./bundle.roc
 dist/
