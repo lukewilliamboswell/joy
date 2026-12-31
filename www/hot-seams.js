@@ -52,6 +52,7 @@ handle.dispatchValue = (id, value) => dispatchValue(id, value);
 // `seen` says the app this runtime succeeds was told `live` is in view, when it
 // is, so the observer does not tell this one again.
 const adopt = (fresh, live, seen) => {
+  releaseDirect(fresh);
   for (const [name, d] of fresh[EVENTS] ?? []) if (d) setHandler(live, name, d);
   if (fresh[LIVE]) live[LIVE] = fresh[LIVE];
   const v = nodeVis.get(fresh);
@@ -82,8 +83,6 @@ handle.hooks = {
   reader: (bytes) => new WireReader(bytes),
   adopt,
   pin: restoreControl,
-  listeners: [domListener, delegatedListener, compositionListener],
-  delegated: () => delegatedEvents,
   nodes: () => nodeList,
   // The attributes this runtime's view put on `node`, or undefined for an
   // element it never set one on, like one it took over from the server.
@@ -96,11 +95,10 @@ handle.hooks = {
   // The view now lives under `node`, which Joy's dev module made match it, with
   // each node that was kept named in `kept`.
   setRoot: (node, kept) => {
-    const prev = root;
     root = node;
-    for (const name of delegatedEvents) {
-      prev.removeEventListener?.(name, delegatedListener);
-      dom.on(root, name, delegatedListener);
+    for (const [name, off] of delegatedEvents) {
+      releaseListener(off);
+      delegatedEvents.set(name, bind(root, name, delegatedListener));
     }
     nodeList = nodeList.map((n) => kept.get(n) ?? n);
   },

@@ -215,7 +215,11 @@ function adopt(app, cap) {
       let report;
       try {
         report = await successor.catchUp(cap.flags, past, replay, saved ? sent : null);
+        if (gone) throw new Error('reload: the app was unmounted');
       } catch (err) {
+        // Replay painted into a private root. Retire its bindings without
+        // unmounting the shared features that still belong to the live app.
+        successor.retire();
         if (err instanceof StopBefore) {
           stoppedForRequest = {
             text: past[err.at].msgs[0]?.text ?? '',
@@ -250,6 +254,7 @@ function adopt(app, cap) {
           dropped: session.slice(at).reduce((n, entry) => n + entry.msgs.length, 0),
         };
         limit = at;
+        successor.retire();
         continue;
       }
       successor.goLive(cap.root, plan, control);
@@ -966,10 +971,6 @@ function instrument(rt) {
     const nodes = new Set(rt.hooks.nodes());
     const watched = new Map();
     const strip = (node) => {
-      for (const name of rt.hooks.handlers(node)?.keys() ?? []) {
-        for (const listener of rt.hooks.listeners) node.removeEventListener?.(name, listener);
-      }
-      for (const listener of rt.hooks.listeners) node.removeEventListener?.('compositionend', listener);
       const v = rt.hooks.visibility(node);
       if (v) {
         v.disconnect();
@@ -978,9 +979,6 @@ function instrument(rt) {
       for (const child of dom.childrenOf(node)) strip(child);
     };
     const rootEl = rt.hooks.root();
-    for (const name of rt.hooks.delegated?.() ?? []) {
-      for (const listener of rt.hooks.listeners) rootEl.removeEventListener?.(name, listener);
-    }
     for (const child of dom.childrenOf(rootEl)) strip(child);
     return { watched, nodes, attrs: rt.hooks.viewAttrs };
   }

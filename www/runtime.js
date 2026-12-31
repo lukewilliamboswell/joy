@@ -451,9 +451,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
   // instead of widening every node's record.
   const nodeVis = new WeakMap(); // node -> { margin, key, id, disconnect }
 
-  // Live visibility observers. cleanupSubtree exists only to disconnect
-  // these, and most apps never use on_visible, so the count lets every
-  // discard-time subtree walk be skipped outright.
+  // Skip discard-time walks when only delegated handlers are in use.
   let visCount = 0;
 
   // Attach or re-arm a visibility observer. A fresh observer reports the
@@ -655,12 +653,40 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     'drag', 'dragstart', 'dragend', 'dragover', 'dragenter', 'dragleave', 'drop',
     'copy', 'cut', 'paste',
   ]);
-  const delegatedEvents = new Set();
+  // The adapter can wrap a handler or attach it outside the node. In
+  // that case only its disposer knows which registration to remove.
+  // Capture the node here: a hot reload can change the runtime's root.
+  function bind(node, name, listener) {
+    const off = dom.on(node, name, listener);
+    return typeof off === 'function' ? off : () => node.removeEventListener?.(name, listener);
+  }
+
+  function releaseListener(off) {
+    try { off(); } catch {
+      // A faulty adapter must not keep the remaining listeners alive.
+      console.error('Joy: the DOM adapter failed to remove an event listener.');
+    }
+  }
+
+  const delegatedEvents = new Map(); // name -> disposer on the current root
   function ensureDelegated(name) {
     if (!delegatedEvents.has(name)) {
-      delegatedEvents.add(name);
-      dom.on(root, name, delegatedListener);
+      delegatedEvents.set(name, bind(root, name, delegatedListener));
     }
+  }
+
+  const directListeners = new Map(); // node -> disposers
+  function bindDirect(node, name, listener) {
+    let disposers = directListeners.get(node);
+    if (!disposers) directListeners.set(node, disposers = []);
+    disposers.push(bind(node, name, listener));
+  }
+
+  function releaseDirect(node) {
+    const disposers = directListeners.get(node);
+    if (!disposers) return;
+    directListeners.delete(node);
+    for (const off of disposers) releaseListener(off);
   }
 
   // Shared root listener for delegated bubbling events. Walks from the event's
@@ -694,8 +720,8 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     const m = eventsFor(node);
     if (!m.has(name)) {
       if (DELEGATED_EVENTS.has(name)) ensureDelegated(name);
-      else dom.on(node, name, domListener);
-      if (name === 'input' && desc.kind === 'value') dom.on(node, 'compositionend', compositionListener);
+      else bindDirect(node, name, domListener);
+      if (name === 'input' && desc.kind === 'value') bindDirect(node, 'compositionend', compositionListener);
     }
     m.set(name, desc);
   }
@@ -1262,18 +1288,14 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     return { claimed: hadKids, nodes };
   }
 
-  // Disconnect visibility observers in a subtree that is about to be
-  // discarded (full rebuild or REPLACE), so they cannot fire or leak. When
-  // no observer is live anywhere, the walk is skipped entirely.
+  // Disconnect observers and direct bindings as their subtree leaves the
+  // view. A move keeps the node and its existing bindings.
   function cleanupSubtree(node) {
-    if (visCount === 0) return;
-    cleanupVisWalk(node);
-  }
-
-  function cleanupVisWalk(node) {
+    if (visCount === 0 && directListeners.size === 0) return;
+    releaseDirect(node);
     const v = nodeVis.get(node);
     if (v) { v.disconnect(); nodeVis.delete(node); visCount--; }
-    for (const c of dom.childrenOf(node)) cleanupVisWalk(c);
+    for (const c of dom.childrenOf(node)) cleanupSubtree(c);
   }
 
   // The node list after a paint that rewrote parts of it. Each edit replaces
@@ -1455,7 +1477,9 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
           // inserts of the general path. Otherwise others' nodes sit among
           // them, and only the app's own are removed.
           if (nRemoved > 0 && dom.childCount(parent) === nRemoved) {
-            if (visCount > 0) for (let r = 0; r < nRemoved; r++) cleanupVisWalk(refs[w[removedAt + r]]);
+            if (visCount || directListeners.size) {
+              for (let r = 0; r < nRemoved; r++) cleanupSubtree(refs[w[removedAt + r]]);
+            }
             dom.clear(parent);
           } else {
             for (let r = 0; r < nRemoved; r++) {
@@ -2079,7 +2103,7 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     unmountController.abort();
     for (const hook of unmountHooks.splice(0)) hook();
     for (const key of [...activeCalls.keys()]) cancelKey(key);
-    cleanupSubtree(root);
+    if (visCount) cleanupSubtree(root);
     stop();
     outPorts.clear();
     files.clear();
@@ -2097,7 +2121,9 @@ export function makeRuntime(exports, dom, root, hydrate = false, others = null) 
     alive = false;
     for (const id of compositionTimers) clearTimeout(id);
     compositionTimers.clear();
-    for (const name of delegatedEvents) root.removeEventListener?.(name, delegatedListener);
+    for (const off of delegatedEvents.values()) releaseListener(off);
+    delegatedEvents.clear();
+    for (const node of directListeners.keys()) releaseDirect(node);
     for (const cleanup of subCleanups.values()) cleanup();
     subCleanups.clear();
     featurePorts.clear();
@@ -2382,7 +2408,9 @@ const textDecoder = new TextDecoder();
 //          one. Required because the Roc side has no default either: every
 //          `init : Str -> ...` receives something, so the page always says what.
 //   dom    the DOM adapter, browser by default. The Node harnesses pass a fake
-//          one to drive an app with no browser around.
+//          one to drive an app with no browser around. An adapter that
+//          wraps a listener must return a disposer from on(node, name, fn).
+//          Otherwise Joy removes fn from node with removeEventListener.
 //   setup  runs before the app starts, so outgoing-port handlers can be
 //          registered in time to receive sends from `init`.
 //   hydrate  claim the server-rendered children of `root` on the first paint
@@ -2429,10 +2457,16 @@ export async function mount(options) {
     });
     let rt = makeRuntime(instance.exports, dom, root, hydrate, others);
     const app = { instance, dispatch: rt.dispatch, dispatchValue: rt.dispatchValue, sendPort: rt.sendPort, onPort: rt.onPort, unmount: rt.unmount, perf: rt.perf, hydration: rt.hydration };
-    setup?.(app);
-    // hot:mount
-    rt.start(flags);
-    return app;
+    try {
+      setup?.(app);
+      // hot:mount
+      rt.start(flags);
+      return app;
+    } catch (err) {
+      // A rejected mount leaves its caller without a handle to unmount.
+      app.unmount();
+      throw err;
+    }
   } finally {
     others?.take(); // stops watching when the walk did not get to run
   }
@@ -2565,7 +2599,10 @@ export const browserDom = {
   fragment: () => document.createDocumentFragment(),
   append: (parent, child) => parent.appendChild(child),
   clear: (node) => { node.replaceChildren(); },
-  on: (node, event, fn) => node.addEventListener(event, fn),
+  on: (node, event, fn) => {
+    node.addEventListener(event, fn);
+    return () => node.removeEventListener(event, fn);
+  },
   setText: (node, s) => { node.nodeValue = s; },
   childrenOf: (node) => Array.from(node.childNodes),
   childCount: (node) => node.childNodes.length,
