@@ -2,7 +2,7 @@
 ##
 ## `Versioned` is opaque (`::`) so every mutation goes through `update`,
 ## `update_try`, or `replace` and advances `rev` automatically. Paired with
-## [Html.memo] or [Lazy.versioned], Joy's host retains only `(id, rev)` instead
+## `Html.memo` or [Lazy.versioned], Joy's host retains only `(id, rev)` instead
 ## of capturing the inner collection in the previous view tree, so `List` and
 ## `Dict` values keep refcount 1 and mutate in place during `update`.
 Versioned(a) :: { id : U64, rev : U64, value : a }.{
