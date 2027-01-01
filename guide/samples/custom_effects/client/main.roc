@@ -1,6 +1,6 @@
 app [Model, Msg, init, subscriptions, update, view] {
 	effects: "effects/main.roc",
-	html: "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst",
+	html: "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.3/pecL4axLGH6BzfhWACbGWzU1bg8CtKpXWqMrG5KijLh.tar.zst",
 	pf: platform "../../../../platform/main.roc",
 }
 

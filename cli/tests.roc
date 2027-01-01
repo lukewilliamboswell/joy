@@ -274,7 +274,7 @@ tests = [
 
 # Fixtures
 
-html_package = "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.1/2w5J5zFS5gXw4qomjVkW8fb89HFgDXvFhh8yxEucYzzR.tar.zst"
+html_package = "https://github.com/lukewilliamboswell/joy-html/releases/download/0.19.0-rc.3/pecL4axLGH6BzfhWACbGWzU1bg8CtKpXWqMrG5KijLh.tar.zst"
 
 ## The platform of the fixture servers, the one ./joy is built on.
 cli_platform = "https://github.com/niclas-ahden/joy-cli-platform/releases/download/0.2.0/3pkYUi1YDYkRBL4T5FayF5BfvNaDHQzArdvHMiww2xR6.tar.zst"

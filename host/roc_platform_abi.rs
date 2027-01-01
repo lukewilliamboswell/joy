@@ -989,6 +989,30 @@ pub struct HtmlKeyedPayload {
     pub _1: RocBox,
 }
 
+/// Payload struct for Memo(Box({} -> Html), U32, U32, U32, U32):
+/// Thunk is first so it always sits at offset 0 on both 32-bit and 64-bit.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HtmlMemoPayload {
+    pub _0: RocErasedCallable,
+    pub _1: u32,
+    pub _2: u32,
+    pub _3: u32,
+    pub _4: u32,
+}
+
+/// Payload struct for MemoDone(U32, U32, U32, U32, U32): five u32 words,
+/// zero heap pointers, zero refcounts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HtmlMemoDonePayload {
+    pub _0: u32,
+    pub _1: u32,
+    pub _2: u32,
+    pub _3: u32,
+    pub _4: u32,
+}
+
 /// Payload struct for Element variant.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1005,7 +1029,9 @@ pub enum HtmlType50Tag {
     Element = 0,
     Keyed = 1,
     Lazy = 2,
-    Text = 3,
+    Memo = 3,
+    MemoDone = 4,
+    Text = 5,
 }
 
 /// Tag union: Html
@@ -1022,6 +1048,8 @@ pub union HtmlType50Payload {
     pub element: core::mem::ManuallyDrop<HtmlType50ElementPayload>,
     pub keyed: core::mem::ManuallyDrop<HtmlKeyedPayload>,
     pub lazy: RocErasedCallable,
+    pub memo: core::mem::ManuallyDrop<HtmlMemoPayload>,
+    pub memo_done: core::mem::ManuallyDrop<HtmlMemoDonePayload>,
     pub text: core::mem::ManuallyDrop<RocStr>,
 }
 
@@ -1168,7 +1196,9 @@ pub enum HtmlType62Tag {
     Element = 0,
     Keyed = 1,
     Lazy = 2,
-    Text = 3,
+    Memo = 3,
+    MemoDone = 4,
+    Text = 5,
 }
 
 /// Tag union: Html
@@ -1185,6 +1215,8 @@ pub union HtmlType62Payload {
     pub element: core::mem::ManuallyDrop<HtmlType62ElementPayload>,
     pub keyed: core::mem::ManuallyDrop<HtmlKeyedPayload>,
     pub lazy: RocErasedCallable,
+    pub memo: core::mem::ManuallyDrop<HtmlMemoPayload>,
+    pub memo_done: core::mem::ManuallyDrop<HtmlMemoDonePayload>,
     pub text: core::mem::ManuallyDrop<RocStr>,
 }
 
@@ -1465,7 +1497,9 @@ pub enum HtmlType99Tag {
     Element = 0,
     Keyed = 1,
     Lazy = 2,
-    Text = 3,
+    Memo = 3,
+    MemoDone = 4,
+    Text = 5,
 }
 
 /// Tag union: Html
@@ -1482,6 +1516,8 @@ pub union HtmlType99Payload {
     pub element: core::mem::ManuallyDrop<HtmlType99ElementPayload>,
     pub keyed: core::mem::ManuallyDrop<HtmlKeyedPayload>,
     pub lazy: RocErasedCallable,
+    pub memo: core::mem::ManuallyDrop<HtmlMemoPayload>,
+    pub memo_done: core::mem::ManuallyDrop<HtmlMemoDonePayload>,
     pub text: core::mem::ManuallyDrop<RocStr>,
 }
 
@@ -1814,6 +1850,9 @@ unsafe extern "C" {
 
     /// Entrypoint: drop_bytes_for_host
     pub fn roc_drop_bytes(arg0: RocListWith<u8, false>);
+
+    /// Entrypoint: drop_lazy_thunk_for_host
+    pub fn roc_drop_lazy_thunk(arg0: RocErasedCallable);
 
     /// Entrypoint: drop_msg_for_host
     pub fn roc_drop_msg(arg0: RocBox);

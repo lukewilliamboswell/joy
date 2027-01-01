@@ -614,16 +614,42 @@ const _: () = assert!(size_of::<Sub>() == size_of::<abi::SubType123>());
 // derived here from the generated types. Nothing in this file states a
 // layout number the compiler has not checked.
 
-// `Html(msg)`: Element(Str, List(Attribute), List(Html)) /
-// Keyed(Str, Box(Html)) / Lazy(Str, Box(thunk)) / Text(Str).
+#[inline]
+unsafe fn is_unique_box(data_ptr: usize) -> bool {
+    data_ptr != 0 && *((data_ptr - 4) as *const isize) == 1
+}
+
+#[inline]
+unsafe fn is_unique_list(data_ptr: usize, cap_or_alloc: usize) -> bool {
+    data_ptr != 0 && (cap_or_alloc & 1) == 0 && *((data_ptr - 4) as *const isize) == 1
+}
+
+// `Html(msg)`: Element / Keyed / Lazy / Memo / MemoDone / Text.
 const TAG_ELEMENT: u8 = HtmlTag::Element as u8;
 const TAG_KEYED: u8 = HtmlTag::Keyed as u8;
 const TAG_LAZY: u8 = HtmlTag::Lazy as u8;
+const TAG_MEMO: u8 = HtmlTag::Memo as u8;
+const TAG_MEMO_DONE: u8 = HtmlTag::MemoDone as u8;
 const TAG_TEXT: u8 = HtmlTag::Text as u8;
 // Lazy payload: the bare thunk callable first in the payload. Spelled
 // node-relative like ATTRS_OFFSET below, so nothing silently rests on the
 // payload sitting at node offset 0.
 const LAZY_CB_OFFSET: usize = offset_of!(Html, payload);
+const MEMO_CB_OFFSET: usize = offset_of!(Html, payload) + offset_of!(abi::HtmlMemoPayload, _0);
+const MEMO_A0_OFFSET: usize = offset_of!(Html, payload) + offset_of!(abi::HtmlMemoPayload, _1);
+const MEMO_A1_OFFSET: usize = offset_of!(Html, payload) + offset_of!(abi::HtmlMemoPayload, _2);
+const MEMO_B0_OFFSET: usize = offset_of!(Html, payload) + offset_of!(abi::HtmlMemoPayload, _3);
+const MEMO_B1_OFFSET: usize = offset_of!(Html, payload) + offset_of!(abi::HtmlMemoPayload, _4);
+const MEMO_DONE_A0_OFFSET: usize =
+    offset_of!(Html, payload) + offset_of!(abi::HtmlMemoDonePayload, _0);
+const MEMO_DONE_A1_OFFSET: usize =
+    offset_of!(Html, payload) + offset_of!(abi::HtmlMemoDonePayload, _1);
+const MEMO_DONE_B0_OFFSET: usize =
+    offset_of!(Html, payload) + offset_of!(abi::HtmlMemoDonePayload, _2);
+const MEMO_DONE_B1_OFFSET: usize =
+    offset_of!(Html, payload) + offset_of!(abi::HtmlMemoDonePayload, _3);
+const MEMO_DONE_SLOT_OFFSET: usize =
+    offset_of!(Html, payload) + offset_of!(abi::HtmlMemoDonePayload, _4);
 // Keyed payload: the identity key Str, then the boxed child node. The
 // wrapper has no DOM footprint of its own: every walker sees through it,
 // and only `node_key` reads it.
@@ -642,13 +668,25 @@ unsafe fn unwrap_keyed(off: usize) -> usize {
     }
     off
 }
+
+#[inline]
+unsafe fn unwrap_keyed_mut(off: usize, mut can_mutate: bool) -> (usize, bool) {
+    let mut off = off;
+    while *((off + DISC_OFFSET) as *const u8) == TAG_KEYED {
+        let child = read_u32(off + KEYED_CHILD_OFFSET) as usize;
+        can_mutate = can_mutate && is_unique_box(child);
+        off = child;
+    }
+    (off, can_mutate)
+}
 const DISC_OFFSET: usize = offset_of!(Html, tag);
 const NODE_STRIDE: usize = size_of::<Html>();
 const ATTRS_OFFSET: usize = offset_of!(Html, payload) + offset_of!(HtmlElementPayload, _1);
 const CHILDREN_OFFSET: usize = offset_of!(Html, payload) + offset_of!(HtmlElementPayload, _2);
 
-// A `RocList`'s length word, for reading list fields at raw offsets.
+// A `RocList`'s length and capacity words, for reading list fields at raw offsets.
 const LIST_LEN_OFFSET: usize = offset_of!(abi::RocList<u8>, length);
+const LIST_CAP_OFFSET: usize = offset_of!(abi::RocList<u8>, capacity_or_alloc_ptr);
 
 // `Attribute(msg)`: Boolean(Str, Bool) /
 // KeyHandler(Str, List(Str), Bool, Bool, Box(KeyEvent -> Box(msg))) /
@@ -1090,10 +1128,10 @@ unsafe fn emit_attr(a: usize) {
     }
 }
 
-/// Walk the Html node at `off`, appending commands. A `Lazy` node emits
-/// its forced subtree, which is what the DOM shows in its place.
-unsafe fn emit(off: usize) {
-    let off = resolve_live(off);
+/// Walk the Html node at `off`, appending commands. A `Lazy` or `Memo` node
+/// emits its forced subtree, which is what the DOM shows in its place.
+unsafe fn emit(off: usize, can_mutate: bool) {
+    let (off, can_mutate) = resolve_live(off, can_mutate);
     match *((off + DISC_OFFSET) as *const u8) {
         TAG_TEXT => {
             let (ptr, len) = str_at(off);
@@ -1112,8 +1150,10 @@ unsafe fn emit(off: usize) {
             // children: RocList of inline Html nodes at off+24
             let children = read_u32(off + CHILDREN_OFFSET) as usize;
             let count = read_u32(off + CHILDREN_OFFSET + LIST_LEN_OFFSET) as usize;
+            let cap = read_u32(off + CHILDREN_OFFSET + LIST_CAP_OFFSET) as usize;
+            let child_mut = can_mutate && is_unique_list(children, cap);
             for i in 0..count {
-                emit(children + i * NODE_STRIDE);
+                emit(children + i * NODE_STRIDE, child_mut);
             }
             push(OP_ELEMENT_CLOSE);
         }
@@ -1181,12 +1221,24 @@ unsafe fn build_prev_counts(off: usize, idx: usize) -> usize {
     // but a skipped diff never looks inside, so only the region's total is
     // written here. When a changed input makes the diff descend, it fills
     // the inner slots first (see the lazy branches in `diff`).
-    if *((off + DISC_OFFSET) as *const u8) == TAG_LAZY {
+    let disc = *((off + DISC_OFFSET) as *const u8);
+    if disc == TAG_LAZY {
         let total = lazy_count(read_u32(off + LAZY_CB_OFFSET) as usize);
         write_prev_count(idx, total);
         return total;
     }
-    let total = if *((off + DISC_OFFSET) as *const u8) == TAG_ELEMENT {
+    if disc == TAG_MEMO_DONE {
+        let slot = read_u32(off + MEMO_DONE_SLOT_OFFSET);
+        let total = *memo_slot(slot).add(4) as usize;
+        write_prev_count(idx, total);
+        return total;
+    }
+    if disc == TAG_MEMO {
+        let total = lazy_count(read_u32(off + MEMO_CB_OFFSET) as usize);
+        write_prev_count(idx, total);
+        return total;
+    }
+    let total = if disc == TAG_ELEMENT {
         let children = read_u32(off + CHILDREN_OFFSET) as usize;
         let count = read_u32(off + CHILDREN_OFFSET + LIST_LEN_OFFSET) as usize;
         let mut n = 1;
@@ -1252,10 +1304,122 @@ pub extern "C" fn lazy_forces() -> u32 {
     unsafe { LAZY_FORCES }
 }
 
-/// How many forced subtrees the lazy table currently retains.
+/// How many forced subtrees the lazy + memo tables currently retain.
 #[no_mangle]
 pub extern "C" fn lazy_entries() -> u32 {
-    unsafe { LAZY_LEN as u32 }
+    unsafe { (LAZY_LEN + MEMO_LIVE_COUNT) as u32 }
+}
+
+// --- Thunk-dropping Memo table ---
+// Flat array indexed by `slot_id`, with an O(1) free list of dead slots.
+// Each entry (6 u32 words = 24 bytes):
+//   [0]: in_use (1 = occupied, 0 = free)
+//   [1]: live (1/0 while occupied; next_free slot index when free)
+//   [2]: fn_ptr (callable function pointer)
+//   [3]: forced_node_ptr (owned Html allocation)
+//   [4]: node_count (DOM footprint measured once at force time)
+//   [5]: contained_thunks (direct Lazy/Memo children inside forced subtree)
+const MEMO_ENTRY: usize = 6;
+const MEMO_FREE_NONE: u32 = 0xFFFF_FFFF;
+static mut MEMO_PTR: usize = 0;
+static mut MEMO_LEN: usize = 0;
+static mut MEMO_CAP: usize = 0;
+static mut MEMO_FREE_HEAD: u32 = MEMO_FREE_NONE;
+static mut MEMO_LIVE_COUNT: usize = 0;
+
+#[inline]
+unsafe fn memo_slot(slot: u32) -> *mut u32 {
+    (MEMO_PTR + (slot as usize) * MEMO_ENTRY * 4) as *mut u32
+}
+
+unsafe fn memo_alloc_slot(fn_ptr: u32, node: usize) -> u32 {
+    let slot = if MEMO_FREE_HEAD != MEMO_FREE_NONE {
+        let s = MEMO_FREE_HEAD;
+        MEMO_FREE_HEAD = *memo_slot(s).add(1);
+        s
+    } else {
+        if MEMO_LEN == MEMO_CAP {
+            let new_cap = if MEMO_CAP == 0 { 8 } else { MEMO_CAP * 2 };
+            let p = if MEMO_PTR == 0 {
+                roc_alloc(new_cap * MEMO_ENTRY * 4, 4)
+            } else {
+                roc_realloc(MEMO_PTR as *mut u8, new_cap * MEMO_ENTRY * 4, 4)
+            } as usize;
+            if p == 0 {
+                core::arch::wasm32::unreachable();
+            }
+            MEMO_PTR = p;
+            MEMO_CAP = new_cap;
+        }
+        let s = MEMO_LEN as u32;
+        MEMO_LEN += 1;
+        s
+    };
+    let e = memo_slot(slot);
+    *e = 1;
+    *e.add(1) = 1;
+    *e.add(2) = fn_ptr;
+    *e.add(3) = node as u32;
+    *e.add(4) = 0;
+    *e.add(5) = 0;
+    MEMO_LIVE_COUNT += 1;
+    LAZY_NEW = true;
+    slot
+}
+
+#[inline]
+unsafe fn memo_write_done(off: usize, a0: u32, a1: u32, b0: u32, b1: u32, slot: u32) {
+    *((off + MEMO_DONE_A0_OFFSET) as *mut u32) = a0;
+    *((off + MEMO_DONE_A1_OFFSET) as *mut u32) = a1;
+    *((off + MEMO_DONE_B0_OFFSET) as *mut u32) = b0;
+    *((off + MEMO_DONE_B1_OFFSET) as *mut u32) = b1;
+    *((off + MEMO_DONE_SLOT_OFFSET) as *mut u32) = slot;
+    *((off + DISC_OFFSET) as *mut u8) = TAG_MEMO_DONE;
+}
+
+/// Force a `TAG_MEMO` node, store its forced subtree in `MEMO_SLOTS`, and when
+/// `can_mutate` is true immediately drop its thunk and rewrite the node in
+/// place to `TAG_MEMO_DONE` so captured collections return to refcount 1
+/// before the next `update`.
+unsafe fn memo_settle(off: usize, can_mutate: bool) -> (usize, bool) {
+    let a0 = read_u32(off + MEMO_A0_OFFSET);
+    let a1 = read_u32(off + MEMO_A1_OFFSET);
+    let b0 = read_u32(off + MEMO_B0_OFFSET);
+    let b1 = read_u32(off + MEMO_B1_OFFSET);
+    let cb = read_u32(off + MEMO_CB_OFFSET) as usize;
+    if !can_mutate {
+        let buf = lazy_force(cb);
+        lazy_mark_entry(cb);
+        return (buf, false);
+    }
+    let buf = roc_alloc(NODE_STRIDE, 8) as usize;
+    if buf == 0 {
+        core::arch::wasm32::unreachable();
+    }
+    let payload = &*(cb as *const abi::RocErasedCallablePayload);
+    let fn_ptr = payload.callable_fn_ptr as u32;
+    let unit: u8 = 0;
+    let mut ret_desc: abi::RocBoxyDescriptor = core::ptr::null();
+    (payload.callable_fn_ptr)(
+        core::ptr::null_mut(),
+        buf as *mut u8,
+        &raw const unit,
+        (cb + abi::ROC_ERASED_CALLABLE_CAPTURE_OFFSET) as *mut u8,
+        core::ptr::null_mut(),
+        &raw mut ret_desc,
+    );
+    LAZY_FORCES += 1;
+    let slot = memo_alloc_slot(fn_ptr, buf);
+    let (nodes, thunks) = measure(buf, true);
+    let e = memo_slot(slot);
+    *e.add(4) = nodes as u32;
+    *e.add(5) = thunks as u32;
+    if thunks > 0 {
+        LAZY_NESTED += 1;
+    }
+    abi::roc_drop_lazy_thunk(cb as abi::RocErasedCallable);
+    memo_write_done(off, a0, a1, b0, b1, slot);
+    (buf, true)
 }
 
 // Lifetime counts of the patch ops the differ emitted, one slot per kind.
@@ -1295,6 +1459,12 @@ pub extern "C" fn patch_ops(kind: u32) -> u32 {
 unsafe fn lazy_diff_begin() {
     for i in 0..LAZY_LEN {
         *lazy_entry(i).add(2) = 0;
+    }
+    for s in 0..MEMO_LEN {
+        let e = memo_slot(s as u32);
+        if *e != 0 {
+            *e.add(1) = 0;
+        }
     }
     LAZY_NEW = false;
     SHARED_SKIP = false;
@@ -1468,17 +1638,34 @@ unsafe fn lazy_count(cb: usize) -> usize {
 /// node contributes its region's measured footprint and counts as one
 /// contained thunk without being walked into: whoever reaches it later
 /// consults its own table entry.
-unsafe fn measure(off: usize) -> (usize, usize) {
-    let off = unwrap_keyed(off);
+unsafe fn measure(off: usize, can_mutate: bool) -> (usize, usize) {
+    let (off, can_mutate) = unwrap_keyed_mut(off, can_mutate);
     match *((off + DISC_OFFSET) as *const u8) {
         TAG_LAZY => (lazy_count(read_u32(off + LAZY_CB_OFFSET) as usize), 1),
+        TAG_MEMO => {
+            let (_content, _) = memo_settle(off, can_mutate);
+            if *((off + DISC_OFFSET) as *const u8) == TAG_MEMO_DONE {
+                let slot = read_u32(off + MEMO_DONE_SLOT_OFFSET);
+                (*memo_slot(slot).add(4) as usize, 1)
+            } else {
+                (lazy_count(read_u32(off + MEMO_CB_OFFSET) as usize), 1)
+            }
+        }
+        TAG_MEMO_DONE => {
+            let slot = read_u32(off + MEMO_DONE_SLOT_OFFSET);
+            let e = memo_slot(slot);
+            *e.add(1) = 1;
+            (*e.add(4) as usize, 1)
+        }
         TAG_ELEMENT => {
             let children = read_u32(off + CHILDREN_OFFSET) as usize;
             let count = read_u32(off + CHILDREN_OFFSET + LIST_LEN_OFFSET) as usize;
+            let cap = read_u32(off + CHILDREN_OFFSET + LIST_CAP_OFFSET) as usize;
+            let child_mut = can_mutate && is_unique_list(children, cap);
             let mut nodes = 1;
             let mut thunks = 0;
             for i in 0..count {
-                let (n, t) = measure(children + i * NODE_STRIDE);
+                let (n, t) = measure(children + i * NODE_STRIDE, child_mut);
                 nodes += n;
                 thunks += t;
             }
@@ -1563,7 +1750,7 @@ unsafe fn lazy_force(cb: usize) -> usize {
     lazy_insert(cb, buf);
     // Measure once, now. Nested thunks force (and measure) during this
     // walk, appending entries, which leaves this entry's index valid.
-    let (nodes, thunks) = measure(buf);
+    let (nodes, thunks) = measure(buf, true);
     let e = lazy_entry(my);
     *e.add(3) = nodes as u32;
     *e.add(4) = thunks as u32;
@@ -1581,29 +1768,43 @@ unsafe fn lazy_force(cb: usize) -> usize {
 #[inline]
 unsafe fn resolve(off: usize) -> usize {
     let mut off = unwrap_keyed(off);
-    while *((off + DISC_OFFSET) as *const u8) == TAG_LAZY {
-        off = unwrap_keyed(lazy_force(read_u32(off + LAZY_CB_OFFSET) as usize));
+    loop {
+        match *((off + DISC_OFFSET) as *const u8) {
+            TAG_LAZY => off = unwrap_keyed(lazy_force(read_u32(off + LAZY_CB_OFFSET) as usize)),
+            TAG_MEMO_DONE => {
+                let slot = read_u32(off + MEMO_DONE_SLOT_OFFSET);
+                off = unwrap_keyed(*memo_slot(slot).add(3) as usize);
+            }
+            TAG_MEMO => off = unwrap_keyed(lazy_force(read_u32(off + MEMO_CB_OFFSET) as usize)),
+            _ => return off,
+        }
     }
-    off
 }
 
-/// `resolve` for nodes of the NEW tree: every forced thunk's entry is
-/// marked live, hits included. A retained thunk can be reached only
-/// through a hit here (a model-held lazy moved so it pairs against a
-/// non-lazy node, or sits inside a freshly built subtree), and without
-/// the mark `lazy_sweep`'s fast path would free content the new tree and
-/// the just-emitted command buffer still reference. Inlined like
-/// `resolve`: both run at every diff level, and an extra frame there
-/// multiplies into the recursion depth the stack can hold.
 #[inline]
-unsafe fn resolve_live(off: usize) -> usize {
-    let mut off = unwrap_keyed(off);
-    while *((off + DISC_OFFSET) as *const u8) == TAG_LAZY {
-        let cb = read_u32(off + LAZY_CB_OFFSET) as usize;
-        off = unwrap_keyed(lazy_force(cb));
-        lazy_mark_entry(cb);
+unsafe fn resolve_live(off: usize, can_mutate: bool) -> (usize, bool) {
+    let (mut off, mut can_mutate) = unwrap_keyed_mut(off, can_mutate);
+    loop {
+        match *((off + DISC_OFFSET) as *const u8) {
+            TAG_LAZY => {
+                let cb = read_u32(off + LAZY_CB_OFFSET) as usize;
+                let forced = lazy_force(cb);
+                lazy_mark_entry(cb);
+                (off, can_mutate) = unwrap_keyed_mut(forced, true);
+            }
+            TAG_MEMO => {
+                let (forced, next_mut) = memo_settle(off, can_mutate);
+                (off, can_mutate) = unwrap_keyed_mut(forced, next_mut);
+            }
+            TAG_MEMO_DONE => {
+                let slot = read_u32(off + MEMO_DONE_SLOT_OFFSET);
+                let e = memo_slot(slot);
+                *e.add(1) = 1;
+                (off, can_mutate) = unwrap_keyed_mut(*e.add(3) as usize, false);
+            }
+            _ => return (off, can_mutate),
+        }
     }
-    off
 }
 
 /// Do two thunks denote the same input? Same function pointer and
@@ -1682,6 +1883,22 @@ unsafe fn lazy_mark_live(off: usize) {
             if content != 0 && thunks != 0 {
                 lazy_mark_live(content);
             }
+        }
+        TAG_MEMO_DONE => {
+            let slot = read_u32(off + MEMO_DONE_SLOT_OFFSET);
+            let e = memo_slot(slot);
+            if *e != 0 {
+                *e.add(1) = 1;
+                let content = *e.add(3) as usize;
+                let thunks = *e.add(5);
+                if content != 0 && thunks != 0 {
+                    lazy_mark_live(content);
+                }
+            }
+        }
+        TAG_MEMO => {
+            let cb = read_u32(off + MEMO_CB_OFFSET) as usize;
+            lazy_mark_entry(cb);
         }
         TAG_ELEMENT => {
             let children = read_u32(off + CHILDREN_OFFSET) as usize;
@@ -1777,6 +1994,26 @@ unsafe fn lazy_sweep() {
             removed = true;
         } else {
             i += 1;
+        }
+    }
+    // Free unreferenced Memo entries back to the O(1) slot free list.
+    for s in 0..MEMO_LEN {
+        let e = memo_slot(s as u32);
+        if *e != 0 && *e.add(1) == 0 {
+            let node = *e.add(3) as usize;
+            abi::roc_drop_view(*(node as *const abi::HtmlType99));
+            roc_dealloc(node as *mut u8, 8);
+            if *e.add(5) > 0 {
+                LAZY_NESTED -= 1;
+            }
+            *e = 0;
+            *e.add(1) = MEMO_FREE_HEAD;
+            *e.add(2) = 0;
+            *e.add(3) = 0;
+            *e.add(4) = 0;
+            *e.add(5) = 0;
+            MEMO_FREE_HEAD = s as u32;
+            MEMO_LIVE_COUNT -= 1;
         }
     }
     // Single/few evictions stay O(1) via the in-place tombstone + move above;
@@ -2146,7 +2383,7 @@ unsafe fn bytes_eq_len(a: usize, b: usize, len: usize) -> bool {
 /// subtree's word count so the runtime knows how many words to consume. The
 /// old subtree's size tells the runtime which stretch of its node list the new
 /// nodes take over.
-unsafe fn replace(idx: usize, new_off: usize) {
+unsafe fn replace(idx: usize, new_off: usize, new_can_mutate: bool) {
     count_patch(PATCH_REPLACE);
     push(OP_REPLACE);
     push(idx as u32);
@@ -2154,7 +2391,7 @@ unsafe fn replace(idx: usize, new_off: usize) {
     let len_pos = CMD_LEN;
     push(0);
     let before = CMD_LEN;
-    emit(new_off);
+    emit(new_off, new_can_mutate);
     set_word(len_pos, (CMD_LEN - before) as u32);
 }
 
@@ -2185,7 +2422,7 @@ unsafe fn node_key(off: usize) -> Option<(u32, u32)> {
 /// into the other is right? Keyed elements match by key; unkeyed elements and
 /// text match positionally (callers only ask about a shared position). A tag
 /// change on a matched pair is `diff`'s problem (it REPLACEs in place).
-unsafe fn same_identity(old_off: usize, new_off: usize) -> bool {
+unsafe fn same_identity(old_off: usize, new_off: usize, new_can_mutate: bool) -> bool {
     // Keys are judged first, on the raw offsets: resolving unwraps the
     // Keyed wrapper and the key would be lost with it, silently degrading
     // a keyed child to a positional match against an unkeyed one.
@@ -2198,6 +2435,10 @@ unsafe fn same_identity(old_off: usize, new_off: usize) -> bool {
     let mut new_off = new_off;
     let mut old_disc = *((old_off + DISC_OFFSET) as *const u8);
     let mut new_disc = *((new_off + DISC_OFFSET) as *const u8);
+    // A MemoDone / Memo pair matches positionally without forcing the new thunk.
+    if old_disc == TAG_MEMO_DONE && new_disc == TAG_MEMO {
+        return true;
+    }
     // A lazy PAIR matches positionally without forcing the new thunk (the
     // whole point of lazy). A lazy on one side only is judged by its forced
     // content instead: the old side is already forced (table lookup), and
@@ -2206,7 +2447,7 @@ unsafe fn same_identity(old_off: usize, new_off: usize) -> bool {
     // in Html.lazy patches it in place instead of rebuilding it.
     if old_disc != new_disc {
         old_off = resolve(old_off);
-        new_off = resolve_live(new_off);
+        (new_off, _) = resolve_live(new_off, new_can_mutate);
         old_disc = *((old_off + DISC_OFFSET) as *const u8);
         new_disc = *((new_off + DISC_OFFSET) as *const u8);
     }
@@ -2217,20 +2458,69 @@ unsafe fn same_identity(old_off: usize, new_off: usize) -> bool {
 
 /// Diff `old`→`new` (both Html node offsets), emitting patch ops. `my` is the
 /// pre-order index of `old` in the previous tree.
-unsafe fn diff(old_off: usize, new_off: usize, my: usize) {
+unsafe fn diff(old_off: usize, new_off: usize, my: usize, new_can_mutate: bool) {
     // Keyed wrappers carry identity for the child-list pairing, which has
     // already happened by the time a pair reaches here: the child is the
     // node.
     let old_off = unwrap_keyed(old_off);
-    let new_off = unwrap_keyed(new_off);
+    let (new_off, new_can_mutate) = unwrap_keyed_mut(new_off, new_can_mutate);
+    let old_tag = *((old_off + DISC_OFFSET) as *const u8);
+    let new_tag = *((new_off + DISC_OFFSET) as *const u8);
+    // Thunk-dropping memo pair: O(1) key + fn_ptr comparison, and drop the
+    // new thunk on BOTH hit and miss so captured collections keep refcount 1.
+    if old_tag == TAG_MEMO_DONE && new_tag == TAG_MEMO {
+        let old_a0 = read_u32(old_off + MEMO_DONE_A0_OFFSET);
+        let old_a1 = read_u32(old_off + MEMO_DONE_A1_OFFSET);
+        let old_b0 = read_u32(old_off + MEMO_DONE_B0_OFFSET);
+        let old_b1 = read_u32(old_off + MEMO_DONE_B1_OFFSET);
+        let old_slot = read_u32(old_off + MEMO_DONE_SLOT_OFFSET);
+        let old_entry = memo_slot(old_slot);
+        let old_fn = *old_entry.add(2);
+        let new_a0 = read_u32(new_off + MEMO_A0_OFFSET);
+        let new_a1 = read_u32(new_off + MEMO_A1_OFFSET);
+        let new_b0 = read_u32(new_off + MEMO_B0_OFFSET);
+        let new_b1 = read_u32(new_off + MEMO_B1_OFFSET);
+        let new_cb = read_u32(new_off + MEMO_CB_OFFSET) as usize;
+        let new_fn = (&*(new_cb as *const abi::RocErasedCallablePayload)).callable_fn_ptr as u32;
+        if old_a0 == new_a0
+            && old_a1 == new_a1
+            && old_b0 == new_b0
+            && old_b1 == new_b1
+            && old_fn == new_fn
+            && new_can_mutate
+        {
+            *old_entry.add(1) = 1;
+            abi::roc_drop_lazy_thunk(new_cb as abi::RocErasedCallable);
+            memo_write_done(new_off, new_a0, new_a1, new_b0, new_b1, old_slot);
+            return;
+        }
+        let old_content = *old_entry.add(3) as usize;
+        build_prev_counts(old_content, my);
+        let (new_content, next_mut) = memo_settle(new_off, new_can_mutate);
+        diff(old_content, new_content, my, next_mut);
+        return;
+    }
+    if old_tag == TAG_MEMO_DONE && new_tag == TAG_MEMO_DONE {
+        let old_slot = read_u32(old_off + MEMO_DONE_SLOT_OFFSET);
+        let new_slot = read_u32(new_off + MEMO_DONE_SLOT_OFFSET);
+        if old_slot == new_slot {
+            *memo_slot(new_slot).add(1) = 1;
+            return;
+        }
+        let old_content = *memo_slot(old_slot).add(3) as usize;
+        let new_entry = memo_slot(new_slot);
+        *new_entry.add(1) = 1;
+        let new_content = *new_entry.add(3) as usize;
+        build_prev_counts(old_content, my);
+        diff(old_content, new_content, my, false);
+        return;
+    }
     // A lazy pair is decided from the thunks alone, without forcing the new
     // one: same input → the retained subtree moves under the new thunk and
     // the whole region is skipped. A changed input forces the new thunk and
     // the forced trees are diffed as normal, so the region patches instead
     // of being rebuilt wholesale.
-    if *((old_off + DISC_OFFSET) as *const u8) == TAG_LAZY
-        && *((new_off + DISC_OFFSET) as *const u8) == TAG_LAZY
-    {
+    if old_tag == TAG_LAZY && new_tag == TAG_LAZY {
         let old_cb = read_u32(old_off + LAZY_CB_OFFSET) as usize;
         let new_cb = read_u32(new_off + LAZY_CB_OFFSET) as usize;
         if old_cb == new_cb {
@@ -2251,24 +2541,24 @@ unsafe fn diff(old_off: usize, new_off: usize, my: usize) {
         build_prev_counts(old_content, my);
         let new_content = lazy_force(new_cb);
         lazy_mark_entry(new_cb);
-        diff(old_content, new_content, my);
+        diff(old_content, new_content, my, true);
         return;
     }
-    // Mixed kinds (lazy on one side only): the forced content is the node.
+    // Mixed kinds (lazy/memo on one side only): the forced content is the node.
     // An old-side region gets its inner pre-order slots filled here for the
     // same reason as in the lazy-pair branch above.
-    let old_was_lazy = *((old_off + DISC_OFFSET) as *const u8) == TAG_LAZY;
+    let old_was_lazy = old_tag == TAG_LAZY || old_tag == TAG_MEMO_DONE || old_tag == TAG_MEMO;
     let old_off = resolve(old_off);
     if old_was_lazy {
         build_prev_counts(old_off, my);
     }
-    let new_off = resolve_live(new_off);
+    let (new_off, new_can_mutate) = resolve_live(new_off, new_can_mutate);
     let old_disc = *((old_off + DISC_OFFSET) as *const u8);
     let new_disc = *((new_off + DISC_OFFSET) as *const u8);
 
     // Different kind (text vs element) → replace.
     if old_disc != new_disc {
-        replace(my, new_off);
+        replace(my, new_off, new_can_mutate);
         return;
     }
 
@@ -2303,7 +2593,7 @@ unsafe fn diff(old_off: usize, new_off: usize, my: usize) {
 
     // Both elements. Different tag → replace the subtree.
     if !str_eq(old_off, new_off) {
-        replace(my, new_off);
+        replace(my, new_off, new_can_mutate);
         return;
     }
 
@@ -2328,7 +2618,7 @@ unsafe fn diff(old_off: usize, new_off: usize, my: usize) {
         }
     }
 
-    diff_children(my, old_off, new_off);
+    diff_children(my, old_off, new_off, new_can_mutate);
 }
 
 const NO_MATCH: u32 = 0xFFFF_FFFF;
@@ -2350,11 +2640,13 @@ unsafe fn key_hash(ptr: u32, len: u32) -> u32 {
 /// algorithm: sync matching prefix and suffix positionally, match the middle
 /// by key, then mark a longest increasing subsequence of the matched old
 /// positions as STAY so the runtime moves as few nodes as possible.
-unsafe fn diff_children(parent_idx: usize, old_off: usize, new_off: usize) {
+unsafe fn diff_children(parent_idx: usize, old_off: usize, new_off: usize, new_can_mutate: bool) {
     let old_data = read_u32(old_off + CHILDREN_OFFSET) as usize;
     let old_n = read_u32(old_off + CHILDREN_OFFSET + LIST_LEN_OFFSET) as usize;
     let new_data = read_u32(new_off + CHILDREN_OFFSET) as usize;
     let new_n = read_u32(new_off + CHILDREN_OFFSET + LIST_LEN_OFFSET) as usize;
+    let new_cap = read_u32(new_off + CHILDREN_OFFSET + LIST_CAP_OFFSET) as usize;
+    let child_mut = new_can_mutate && is_unique_list(new_data, new_cap);
     if old_n == 0 && new_n == 0 {
         return;
     }
@@ -2416,7 +2708,7 @@ unsafe fn diff_children(parent_idx: usize, old_off: usize, new_off: usize) {
 
     // 1. Sync the matching prefix; those pairs are in place.
     let mut lo = 0;
-    while lo < old_n && lo < new_n && same_identity(old_at(lo), new_at(lo)) {
+    while lo < old_n && lo < new_n && same_identity(old_at(lo), new_at(lo), child_mut) {
         *m4n.add(lo) = lo as u32;
         *stay.add(lo) = 1;
         *old_used.add(lo) = 1;
@@ -2426,7 +2718,7 @@ unsafe fn diff_children(parent_idx: usize, old_off: usize, new_off: usize) {
     // 2. Sync the matching suffix. e1/e2 are exclusive ends of the middle.
     let mut e1 = old_n;
     let mut e2 = new_n;
-    while e1 > lo && e2 > lo && same_identity(old_at(e1 - 1), new_at(e2 - 1)) {
+    while e1 > lo && e2 > lo && same_identity(old_at(e1 - 1), new_at(e2 - 1), child_mut) {
         e1 -= 1;
         e2 -= 1;
         *m4n.add(e2) = e1 as u32;
@@ -2608,7 +2900,7 @@ unsafe fn diff_children(parent_idx: usize, old_off: usize, new_off: usize) {
                 let len_pos = CMD_LEN;
                 push(0);
                 let before = CMD_LEN;
-                emit(new_at(k));
+                emit(new_at(k), child_mut);
                 set_word(len_pos, (CMD_LEN - before) as u32);
             } else {
                 push(if *stay.add(k) == 1 { REORDER_STAY } else { REORDER_MOVE });
@@ -2625,7 +2917,7 @@ unsafe fn diff_children(parent_idx: usize, old_off: usize, new_off: usize) {
     for k in 0..new_n {
         let m = *m4n.add(k);
         if m != NO_MATCH {
-            diff(old_at(m as usize), new_at(k), *starts.add(m as usize) as usize);
+            diff(old_at(m as usize), new_at(k), *starts.add(m as usize) as usize, child_mut);
         }
     }
 
@@ -2649,7 +2941,7 @@ unsafe fn render_current() {
         let t1 = joy_bench_now();
         CMD_LEN = 0;
         push(MODE_FULL);
-        emit(&raw const ROOT as usize);
+        emit(&raw const ROOT as usize, true);
         HAVE_PREV = true;
         #[cfg(joy_bench)]
         {
@@ -2680,7 +2972,7 @@ unsafe fn render_current() {
         // Precompute the previous tree's pre-order subtree sizes once, so the
         // diff advances child indices by lookup instead of re-walking subtrees.
         build_prev_counts(&raw const PREV_ROOT as usize, 0);
-        diff(&raw const PREV_ROOT as usize, &raw const ROOT as usize, 0);
+        diff(&raw const PREV_ROOT as usize, &raw const ROOT as usize, 0, true);
         // The dropper's Html got its own schema type id; same runtime type.
         abi::roc_drop_view(*(&raw const PREV_ROOT as *const abi::HtmlType99));
         // With the previous tree gone, retained lazy subtrees whose thunks
@@ -3228,16 +3520,16 @@ pub extern "C" fn effects_clear() {
 /// WITHOUT rendering. Callers render (and re-sync subscriptions) themselves
 /// so a batch of messages paints once.
 ///
-/// Ownership: the host keeps its own +1 on MODEL across the call (incref
-/// before, because `update` consumes one model ref). The old box is dropped
-/// and the returned one adopted. The msg ref passed in is consumed by
-/// `update`.
+/// Ownership: the host transfers its sole +1 on MODEL directly into
+/// `roc_update` so `Box.unbox` sees refcount 1 and unshared collections in
+/// `Model` can mutate in place instead of copying O(N). `roc_update` consumes
+/// the old box and returns the new owned box, which the host adopts.
 unsafe fn apply_msg(msg_box: usize) {
     #[cfg(joy_bench)]
     let t0 = joy_bench_now();
-    incref(MODEL);
-    let ret = abi::roc_update(MODEL as abi::RocBox, msg_box as abi::RocBox);
-    abi::roc_drop_model(MODEL as abi::RocBox);
+    let old_model = MODEL;
+    MODEL = 0;
+    let ret = abi::roc_update(old_model as abi::RocBox, msg_box as abi::RocBox);
     MODEL = ret._0 as usize;
     run_cmds(&ret._1);
     drop_cmds(&ret._1);

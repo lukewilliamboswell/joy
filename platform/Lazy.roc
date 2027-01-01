@@ -15,8 +15,19 @@
 ## For a mapper with captures, prepare it when its dependencies change
 ## and keep the resulting function in the model.
 import html.Html
+import Versioned
 
 Lazy := [].{
+
+	## Render a `Versioned` value with thunk-dropping memoization: skips in O(1)
+	## when `(id, rev)` is unchanged and drops the thunk immediately after
+	## render so `Versioned.update` preserves refcount-1 in-place mutation.
+	versioned : Versioned(a), (a -> Html(msg)) -> Html(msg)
+	versioned = |v, render| Html.memo(v.id(), v.rev(), || render(v.value()))
+
+	## Like [Lazy.versioned], mapping the child's messages to the parent's `msg`.
+	versioned_map : (child -> msg), Versioned(a), (a -> Html(child)) -> Html(msg)
+	versioned_map = |to_msg, v, render| Html.memo(v.id(), v.rev(), || Html.map(render(v.value()), to_msg))
 
 	## Prepare a lazy child view with one input and map its messages to the parent.
 	map : (child -> msg), (a -> Html(child)) -> (a -> Html(msg))
